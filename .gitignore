@@ -3,3 +3,5 @@
 *.mkv
 *.png
 !docs/*.png
+/models
+/dist

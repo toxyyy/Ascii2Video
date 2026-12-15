@@ -3,6 +3,7 @@
 mod app;
 mod ascii;
 mod jobs;
+mod matte;
 mod video;
 mod widgets;
 
@@ -10,6 +11,17 @@ use eframe::egui;
 
 fn main() -> eframe::Result {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--write-icon") {
+        let Some(out) = args.get(1) else {
+            eprintln!("usage: ascii2video --write-icon <file.ico>");
+            std::process::exit(2);
+        };
+        if let Err(e) = write_icon(std::path::Path::new(out)) {
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if args.first().is_some_and(|a| a == "--headless") {
         if let Err(e) = headless(&args[1..]) {
             eprintln!("error: {e:#}");
@@ -40,7 +52,8 @@ fn main() -> eframe::Result {
 ///
 /// Options (any order): a number = frame time in seconds (PNG only), `shape` / `brightness`
 /// = render mode, `16:9` `9:16` `1:1` `4:3` `21:9` = aspect ratio, an encoder name
-/// (`libx264`, `h264_nvenc`, `libx265`, `hevc_nvenc`), `444` = 4:4:4 chroma.
+/// (`libx264`, `h264_nvenc`, `libx265`, `hevc_nvenc`), `444` = 4:4:4 chroma,
+/// `removebg` / `removebg-hq` = remove the background with the fast / high-quality model.
 fn headless(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -61,6 +74,13 @@ fn headless(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
             settings.render_mode = ascii::RenderMode::Shape;
         } else if a == "brightness" {
             settings.render_mode = ascii::RenderMode::Brightness;
+        } else if a == "removebg" || a == "removebg-hq" {
+            settings.remove_bg = true;
+            settings.bg_model = if a == "removebg" {
+                ascii::BgModel::Fast
+            } else {
+                ascii::BgModel::Quality
+            };
         } else if a == "444" {
             opts.chroma444 = true;
         } else if let Some(r) = ascii::Aspect::ALL.into_iter().find(|r| r.label() == a) {
@@ -87,8 +107,15 @@ fn headless(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("png"));
     if is_png {
-        let frame = video::grab_frame(&info, time)?;
+        let mut frame = video::grab_frame(&info, time, None)?;
         let t0 = std::time::Instant::now();
+        if settings.remove_bg {
+            matte::Matte::shared(settings.bg_model)?.apply(&mut frame)?;
+            eprintln!(
+                "background removed in {:.1} ms",
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
         let (_, img) = ascii::frame_to_image(&frame, &settings, &atlas);
         eprintln!(
             "converted in {:.1} ms -> {}x{}",
@@ -114,6 +141,7 @@ fn headless(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
             atlas,
             opts,
             out: output,
+            cached: None,
         },
         egui::Context::default(),
     );
@@ -129,5 +157,42 @@ fn headless(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
         p.done.load(Ordering::Relaxed),
         *p.elapsed_secs.lock().unwrap()
     );
+    Ok(())
+}
+
+/// Writes the app logo as a multi-size .ico (PNG-compressed entries), for the installer
+/// and the executable's embedded icon.
+fn write_icon(out: &std::path::Path) -> anyhow::Result<()> {
+    let sizes = [16u32, 24, 32, 48, 64, 128, 256];
+    let mut pngs = Vec::new();
+    for &s in &sizes {
+        let icon = widgets::app_icon(s);
+        let mut buf = Vec::new();
+        image::ImageEncoder::write_image(
+            image::codecs::png::PngEncoder::new(&mut buf),
+            &icon.rgba,
+            icon.width,
+            icon.height,
+            image::ExtendedColorType::Rgba8,
+        )?;
+        pngs.push((s, buf));
+    }
+    let mut ico = Vec::new();
+    ico.extend_from_slice(&[0, 0, 1, 0]);
+    ico.extend_from_slice(&(pngs.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * pngs.len() as u32;
+    for (s, png) in &pngs {
+        let dim = if *s >= 256 { 0 } else { *s as u8 };
+        ico.extend_from_slice(&[dim, dim, 0, 0]);
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&32u16.to_le_bytes());
+        ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&offset.to_le_bytes());
+        offset += png.len() as u32;
+    }
+    for (_, png) in &pngs {
+        ico.extend_from_slice(png);
+    }
+    std::fs::write(out, ico)?;
     Ok(())
 }

@@ -2,14 +2,15 @@
 //! and the drag-and-drop overlay.
 
 use eframe::egui::{
-    self, Color32, CornerRadius, Id, Mesh, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind,
-    Ui, Vec2, ViewportCommand, Widget, ecolor::Hsva, epaint::Shadow,
+    self, Color32, CornerRadius, Id, Mesh, Pos2, Rect, Response, RichText, Sense, Shape, Stroke,
+    StrokeKind, Ui, Vec2, ViewportCommand, Widget, ecolor::Hsva, epaint::Shadow,
 };
 
 pub const ACCENT: Color32 = Color32::from_rgb(70, 225, 150);
 const TEXT: Color32 = Color32::from_rgb(214, 214, 214);
 const TEXT_WEAK: Color32 = Color32::from_rgb(130, 130, 130);
 const BORDER: Color32 = Color32::from_rgb(38, 38, 38);
+pub const DANGER: Color32 = Color32::from_rgb(240, 90, 90);
 pub const TITLE_BAR_HEIGHT: f32 = 34.0;
 
 // ---------------------------------------------------------------------------
@@ -149,6 +150,10 @@ pub enum Icon {
     Pause,
     SkipBack,
     SkipForward,
+    StepBack,
+    StepForward,
+    Reset,
+    Download,
     Minimize,
     Maximize,
     Restore,
@@ -187,6 +192,45 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                     Stroke::NONE,
                 ));
             }
+        }
+        Icon::StepBack | Icon::StepForward => {
+            let d = if icon == Icon::StepForward { 1.0 } else { -1.0 };
+            painter.add(Shape::convex_polygon(
+                vec![p(-0.5 * d, -0.6), p(0.3 * d, 0.0), p(-0.5 * d, 0.6)],
+                color,
+                Stroke::NONE,
+            ));
+            painter.rect_filled(
+                Rect::from_center_size(p(0.5 * d, 0.0), Vec2::new(s * 0.22, s * 1.2)),
+                0.5,
+                color,
+            );
+        }
+        Icon::Reset => {
+            // Circular arrow, counter-clockwise.
+            let pts: Vec<Pos2> = (0..=20)
+                .map(|i| {
+                    let a = (-40.0 + i as f32 * 14.0f32).to_radians();
+                    p(0.65 * a.cos(), 0.65 * a.sin())
+                })
+                .collect();
+            let start = pts[0];
+            painter.add(Shape::line(pts, st));
+            painter.add(Shape::convex_polygon(
+                vec![
+                    start + Vec2::new(-0.35 * s, -0.05 * s),
+                    start + Vec2::new(0.25 * s, -0.2 * s),
+                    start + Vec2::new(0.05 * s, 0.35 * s),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Download => {
+            painter.line_segment([p(0.0, -0.8), p(0.0, 0.35)], st);
+            painter.line_segment([p(-0.4, -0.05), p(0.0, 0.35)], st);
+            painter.line_segment([p(0.4, -0.05), p(0.0, 0.35)], st);
+            painter.line_segment([p(-0.8, 0.75), p(0.8, 0.75)], st);
         }
         Icon::Open => {
             painter.add(Shape::closed_line(
@@ -291,6 +335,7 @@ pub struct IconButton<'a> {
     icon: Icon,
     text: Option<&'a str>,
     accent: bool,
+    danger: bool,
     size: f32,
 }
 
@@ -300,6 +345,7 @@ impl<'a> IconButton<'a> {
             icon,
             text: None,
             accent: false,
+            danger: false,
             size: 26.0,
         }
     }
@@ -310,6 +356,16 @@ impl<'a> IconButton<'a> {
     /// Highlighted primary action.
     pub fn accent(mut self) -> Self {
         self.accent = true;
+        self
+    }
+    /// Destructive action: red text and outline.
+    pub fn danger(mut self) -> Self {
+        self.danger = true;
+        self
+    }
+    /// Larger button (e.g. the main transport controls).
+    pub fn size(mut self, size: f32) -> Self {
+        self.size = size;
         self
     }
 }
@@ -343,11 +399,24 @@ impl Widget for IconButton<'_> {
                 };
                 fg = Color32::BLACK;
             }
+            let mut stroke = vis.bg_stroke;
+            if self.danger && enabled {
+                fg = DANGER;
+                stroke = Stroke::new(
+                    1.0,
+                    DANGER.gamma_multiply(if resp.hovered() { 1.0 } else { 0.6 }),
+                );
+                fill = if resp.hovered() {
+                    DANGER.gamma_multiply(0.15)
+                } else {
+                    Color32::TRANSPARENT
+                };
+            }
             ui.painter().rect(
                 rect,
                 CornerRadius::same(5),
                 fill,
-                vis.bg_stroke,
+                stroke,
                 StrokeKind::Inside,
             );
             let icon_rect = Rect::from_min_size(rect.min + Vec2::splat(pad), Vec2::splat(icon_px));
@@ -718,6 +787,250 @@ pub fn progress_overlay(ui: &Ui, rect: Rect, text: &str, fraction: f32) {
     let mut fill = bar;
     fill.set_width(bar.width() * fraction.clamp(0.0, 1.0));
     painter.rect_filled(fill, 3.0, ACCENT);
+}
+
+/// True on the first frame a button is pressed and then repeatedly while it is held,
+/// after a short delay, every `interval` seconds.
+pub fn hold_repeat(ui: &Ui, resp: &Response, interval: f64) -> bool {
+    let id = resp.id.with("hold");
+    if !resp.is_pointer_button_down_on() {
+        let was_held = ui.data_mut(|d| d.remove_temp::<f64>(id)).is_some();
+        // Activation without a pointer press (keyboard, accessibility) still counts once.
+        return resp.clicked() && !was_held;
+    }
+    let now = ui.input(|i| i.time);
+    let next = ui.data(|d| d.get_temp::<f64>(id));
+    let fire = match next {
+        None => {
+            ui.data_mut(|d| d.insert_temp(id, now + 0.35));
+            true
+        }
+        Some(t) if now >= t => {
+            ui.data_mut(|d| d.insert_temp(id, t.max(now - interval) + interval));
+            true
+        }
+        Some(_) => false,
+    };
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_secs_f64(interval.min(0.05)));
+    fire
+}
+
+pub struct TimelineResponse {
+    /// Time the user dragged or clicked to.
+    pub seek: Option<f64>,
+    pub dragging: bool,
+    pub released: bool,
+}
+
+/// A tall seek bar: played part in the accent colour, pre-rendered part lighter grey,
+/// export range marked underneath, and a hover tooltip with the time.
+pub fn timeline(
+    ui: &mut Ui,
+    time: f64,
+    duration: f64,
+    rendered: f32,
+    range: (f64, f64),
+    fmt: impl Fn(f64) -> String,
+) -> TimelineResponse {
+    let height = 26.0;
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), height),
+        Sense::click_and_drag(),
+    );
+    let d = duration.max(1e-6);
+    let x_of = |t: f64| rect.left() + (t / d).clamp(0.0, 1.0) as f32 * rect.width();
+    let t_of = |x: f32| ((x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64 * d;
+
+    let hovered = resp.hovered() || resp.dragged();
+    let track_h = if hovered { 10.0 } else { 8.0 };
+    let track = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), track_h));
+    let painter = ui.painter();
+    painter.rect_filled(track, 4.0, Color32::from_gray(38));
+    if rendered > 0.0 {
+        let mut r = track;
+        r.set_right(track.left() + track.width() * rendered.clamp(0.0, 1.0));
+        painter.rect_filled(r, 4.0, Color32::from_gray(70));
+    }
+    let mut played = track;
+    played.set_right(x_of(time));
+    painter.rect_filled(played, 4.0, ACCENT);
+    // Export range.
+    if range.0 > 0.0 || range.1 < duration - 1e-3 {
+        let y = track.bottom() + 4.0;
+        painter.line_segment(
+            [Pos2::new(x_of(range.0), y), Pos2::new(x_of(range.1), y)],
+            Stroke::new(2.0, ACCENT.gamma_multiply(0.5)),
+        );
+    }
+    let handle = Pos2::new(x_of(time), rect.center().y);
+    painter.circle_filled(handle, if hovered { 9.0 } else { 7.5 }, Color32::WHITE);
+    painter.circle_filled(handle, 3.0, ACCENT);
+
+    if let Some(pos) = resp.hover_pos() {
+        let t = t_of(pos.x);
+        painter.line_segment(
+            [
+                Pos2::new(pos.x, track.top() - 3.0),
+                Pos2::new(pos.x, track.bottom() + 3.0),
+            ],
+            Stroke::new(1.0, Color32::from_white_alpha(120)),
+        );
+        egui::Tooltip::always_open(
+            ui.ctx().clone(),
+            ui.layer_id(),
+            resp.id.with("tip"),
+            egui::PopupAnchor::Position(Pos2::new(pos.x, rect.top() - 28.0)),
+        )
+        .gap(0.0)
+        .show(|ui| ui.label(fmt(t)));
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let seek = if resp.dragged() || resp.clicked() || resp.drag_started() {
+        resp.interact_pointer_pos().map(|p| t_of(p.x))
+    } else {
+        None
+    };
+    TimelineResponse {
+        seek,
+        dragging: resp.dragged(),
+        released: resp.drag_stopped(),
+    }
+}
+
+/// The empty-state box: dashed outline, clickable to open a file.
+pub fn drop_zone(ui: &mut Ui) -> Response {
+    let area = ui.available_rect_before_wrap();
+    let rect = Rect::from_center_size(
+        area.center(),
+        Vec2::new(
+            area.width().min(560.0) - 40.0,
+            area.height().min(320.0) - 40.0,
+        ),
+    );
+    let resp = ui.interact(rect, ui.scope_id().with("drop_zone"), Sense::click());
+    let hovered = resp.hovered();
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(rect, 12.0, ACCENT.gamma_multiply(0.06));
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let col = if hovered {
+        ACCENT
+    } else {
+        Color32::from_gray(80)
+    };
+    let path = vec![
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+        rect.left_top(),
+    ];
+    painter.extend(Shape::dashed_line(&path, Stroke::new(1.5, col), 10.0, 7.0));
+    let c = rect.center();
+    paint_icon(
+        painter,
+        Rect::from_center_size(c - Vec2::new(0.0, 46.0), Vec2::splat(40.0)),
+        Icon::Open,
+        if hovered { ACCENT } else { TEXT_WEAK },
+    );
+    painter.text(
+        c + Vec2::new(0.0, 4.0),
+        egui::Align2::CENTER_CENTER,
+        "Drop a video or image here",
+        egui::FontId::proportional(22.0),
+        TEXT,
+    );
+    painter.text(
+        c + Vec2::new(0.0, 34.0),
+        egui::Align2::CENTER_CENTER,
+        "or click to browse",
+        egui::FontId::proportional(14.0),
+        if hovered { ACCENT } else { TEXT_WEAK },
+    );
+    ui.advance_cursor_after_rect(area);
+    resp
+}
+
+#[derive(PartialEq, Eq)]
+pub enum StaleAction {
+    None,
+    Rerender,
+    Revert,
+}
+
+/// Greys out `rect` and shows the "settings changed" card with Re-render / Revert.
+pub fn stale_card(ui: &mut Ui, rect: Rect, note: Option<&str>) -> StaleAction {
+    ui.painter()
+        .rect_filled(rect, 0.0, Color32::from_black_alpha(185));
+    let card = Rect::from_center_size(
+        rect.center(),
+        Vec2::new(320.0, if note.is_some() { 200.0 } else { 176.0 }),
+    );
+    let mut action = StaleAction::None;
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(card)
+            .layout(egui::Layout::top_down(egui::Align::Center)),
+    );
+    egui::Frame::new()
+        .fill(Color32::from_gray(14))
+        .stroke(Stroke::new(1.0, Color32::from_gray(50)))
+        .corner_radius(10.0)
+        .inner_margin(20.0)
+        .show(&mut child, |ui| {
+            ui.set_width(card.width() - 40.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("You changed some settings")
+                        .size(17.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                ui.add_space(2.0);
+                ui.label(RichText::new("The video below still shows the old render.").weak());
+                if let Some(n) = note {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(n)
+                            .small()
+                            .color(Color32::from_rgb(230, 190, 90)),
+                    );
+                }
+                ui.add_space(14.0);
+                if ui
+                    .add(
+                        IconButton::new(Icon::Reset)
+                            .text("Re-render")
+                            .accent()
+                            .size(36.0),
+                    )
+                    .clicked()
+                {
+                    action = StaleAction::Rerender;
+                }
+                ui.add_space(8.0);
+                let revert = ui.add(
+                    egui::Label::new(
+                        RichText::new("Revert settings")
+                            .color(TEXT_WEAK)
+                            .underline(),
+                    )
+                    .sense(Sense::click()),
+                );
+                if revert.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if revert.clicked() {
+                    action = StaleAction::Revert;
+                }
+            });
+        });
+    action
 }
 
 #[cfg(test)]

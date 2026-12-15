@@ -1,6 +1,6 @@
 [package]
 name = "ascii2video"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Convert videos into high-detail coloured ASCII art videos"
 license = "MIT"
@@ -16,7 +16,12 @@ eframe = { version = "0.38.0", features = ["persistence"] }
 epaint_default_fonts = "0.38"
 fontdue = "0.9.5"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
+lz4_flex = "0.14.2"
 rayon = "1.12.0"
 rfd = "0.18.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+tract-onnx = "0.23.11"
+
+[build-dependencies]
+winresource = "0.1.34"

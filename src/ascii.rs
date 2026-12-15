@@ -1,12 +1,15 @@
 //! The conversion engine: glyph atlas, frame sampling, character selection and rendering.
 //!
 //! Pipeline for one frame:
-//! 1. `sample_grid` area-averages the source frame down to a sub-grid of
-//!    `SUB_W x SUB_H` samples per character cell.
-//! 2. `convert` turns each cell's samples into a glyph + foreground/background colour.
-//! 3. `render` paints the cell grid into an RGB image using the pre-rasterised glyph masks.
+//! 1. `sample_grid` area-averages the source frame down to `SUB_W x SUB_H` samples per cell.
+//! 2. `convert` picks a glyph per cell and stores the cell's (adjusted) average colour.
+//!    This is the expensive step, and the only one that is cached for playback.
+//! 3. `render` crops the grid to the output aspect ratio, derives foreground/background
+//!    colours from the colour settings, and paints the glyph masks. Colour and aspect
+//!    changes therefore never need a re-render.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow};
 use rayon::prelude::*;
@@ -24,13 +27,27 @@ const SHAPE_WEIGHT: f32 = 6.0;
 const SHAPE_FULL_STD: f32 = 0.04;
 /// Below this std-dev a cell is treated as flat and uses the brightness ramp.
 const SHAPE_MIN_STD: f32 = 0.008;
+/// Cells with less mean opacity than this become empty when the background is removed.
+const ALPHA_CUTOFF: f32 = 0.35;
 
-/// A packed RGB24 image.
+/// A packed RGB24 image, optionally with an alpha mask (from background removal).
 #[derive(Clone)]
 pub struct RgbFrame {
     pub width: usize,
     pub height: usize,
     pub data: Vec<u8>,
+    pub alpha: Option<Arc<Vec<u8>>>,
+}
+
+impl RgbFrame {
+    pub fn new(width: usize, height: usize, data: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            data,
+            alpha: None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -156,7 +173,7 @@ impl Aspect {
             Self::Ultra21x9 => "21:9",
         }
     }
-    fn ratio(self) -> Option<f64> {
+    pub fn ratio(self) -> Option<f64> {
         match self {
             Self::Source => None,
             Self::Wide16x9 => Some(16.0 / 9.0),
@@ -166,7 +183,7 @@ impl Aspect {
             Self::Ultra21x9 => Some(21.0 / 9.0),
         }
     }
-    /// Centred crop `(x, y, w, h)` of a `w x h` source that has this aspect ratio.
+    /// Centred crop `(x, y, w, h)` of a `w x h` area that has this aspect ratio.
     pub fn crop(self, w: usize, h: usize) -> (usize, usize, usize, usize) {
         let Some(r) = self.ratio() else {
             return (0, 0, w, h);
@@ -177,6 +194,42 @@ impl Aspect {
         } else {
             let ch = ((w as f64 / r).round() as usize).clamp(1, h);
             (0, (h - ch) / 2, w, ch)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BgModel {
+    /// U²-Net-p: small and fast.
+    Fast,
+    /// IS-Net general use: large, slow, clean edges.
+    Quality,
+}
+
+impl BgModel {
+    pub const ALL: [Self; 2] = [Self::Fast, Self::Quality];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "Fast (U²-Net-p, 4.6 MB)",
+            Self::Quality => "High quality (IS-Net, 179 MB, slow)",
+        }
+    }
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::Fast => "u2netp.onnx",
+            Self::Quality => "isnet-general-use.onnx",
+        }
+    }
+    pub fn url(self) -> String {
+        format!(
+            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/{}",
+            self.file_name()
+        )
+    }
+    pub fn size_bytes(self) -> u64 {
+        match self {
+            Self::Fast => 4_574_861,
+            Self::Quality => 178_648_008,
         }
     }
 }
@@ -205,6 +258,8 @@ pub struct Settings {
     pub gamma: f32,
     pub saturation: f32,
     pub invert: bool,
+    pub remove_bg: bool,
+    pub bg_model: BgModel,
 }
 
 impl Default for Settings {
@@ -228,8 +283,24 @@ impl Default for Settings {
             gamma: 1.0,
             saturation: 1.1,
             invert: false,
+            remove_bg: false,
+            bg_model: BgModel::Fast,
         }
     }
+}
+
+/// The settings that change which glyphs are chosen. Only these need a re-render;
+/// everything else (colours, background, aspect) is applied when drawing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConvertKey {
+    columns: usize,
+    font_size: u32,
+    render_mode: RenderMode,
+    chars: String,
+    detail: u32,
+    adjust: [u32; 4],
+    invert: bool,
+    remove_bg: Option<BgModel>,
 }
 
 impl Settings {
@@ -239,6 +310,40 @@ impl Settings {
             self.font_size.to_bits(),
             self.charset.chars(&self.custom_chars),
         )
+    }
+
+    pub fn convert_key(&self) -> ConvertKey {
+        ConvertKey {
+            columns: self.columns,
+            font_size: self.font_size.to_bits(),
+            render_mode: self.render_mode,
+            chars: self.charset.chars(&self.custom_chars),
+            detail: if self.render_mode == RenderMode::Shape {
+                self.detail.to_bits()
+            } else {
+                0
+            },
+            adjust: [self.brightness, self.contrast, self.gamma, self.saturation].map(f32::to_bits),
+            invert: self.invert,
+            remove_bg: self.remove_bg.then_some(self.bg_model),
+        }
+    }
+
+    /// Copies the glyph-affecting settings from `other`, keeping this one's colours/aspect.
+    pub fn take_convert_settings(&mut self, other: &Settings) {
+        self.columns = other.columns;
+        self.font_size = other.font_size;
+        self.render_mode = other.render_mode;
+        self.charset = other.charset;
+        self.custom_chars = other.custom_chars.clone();
+        self.detail = other.detail;
+        self.brightness = other.brightness;
+        self.contrast = other.contrast;
+        self.gamma = other.gamma;
+        self.saturation = other.saturation;
+        self.invert = other.invert;
+        self.remove_bg = other.remove_bg;
+        self.bg_model = other.bg_model;
     }
 }
 
@@ -263,10 +368,14 @@ pub struct GlyphAtlas {
     /// Coverage normalised so the densest glyph is 1.0.
     pub norm_coverage: Vec<f32>,
     /// Brightness (0..255) -> glyph index, for the plain ramp.
-    lut: Vec<u16>,
+    lut: Vec<u8>,
+    /// Index of the space glyph, used for removed background.
+    space: u8,
 }
 
 pub const DEFAULT_FONT: &[u8] = epaint_default_fonts::HACK_REGULAR;
+/// Cells store the glyph index in a byte.
+const MAX_GLYPHS: usize = 255;
 
 impl GlyphAtlas {
     pub fn new(font_bytes: &[u8], px: f32, chars: &str) -> Result<Self> {
@@ -281,7 +390,11 @@ impl GlyphAtlas {
 
         let mut seen = HashSet::new();
         let mut glyphs = Vec::new();
-        for ch in chars.chars() {
+        // Always include a space so removed background has somewhere to go.
+        for ch in chars.chars().chain(std::iter::once(' ')) {
+            if glyphs.len() >= MAX_GLYPHS {
+                break;
+            }
             if ch.is_control() || !seen.insert(ch) {
                 continue;
             }
@@ -314,10 +427,11 @@ impl GlyphAtlas {
             };
             glyphs.push(make_glyph(ch, mask, cell_w, cell_h));
         }
-        if glyphs.is_empty() {
-            glyphs.push(make_glyph(' ', vec![0; cell_w * cell_h], cell_w, cell_h));
-        }
+        let space = glyphs.iter().position(|g| g.ch == ' ').unwrap_or(0) as u8;
+        Ok(Self::finish(cell_w, cell_h, glyphs, space))
+    }
 
+    fn finish(cell_w: usize, cell_h: usize, glyphs: Vec<Glyph>, space: u8) -> Self {
         let max_cov = glyphs
             .iter()
             .map(|g| g.coverage)
@@ -336,18 +450,73 @@ impl GlyphAtlas {
                         best = i;
                     }
                 }
-                best as u16
+                best as u8
             })
             .collect();
-
-        Ok(Self {
+        Self {
             cell_w,
             cell_h,
             glyphs,
             norm_coverage,
             lut,
-        })
+            space,
+        }
     }
+
+    /// A copy with every glyph mask area-resampled by `scale` (< 1), for drawing previews
+    /// at screen size instead of full output resolution.
+    pub fn scaled(&self, scale: f32) -> Self {
+        let cw = ((self.cell_w as f32 * scale).round() as usize).max(1);
+        let ch = ((self.cell_h as f32 * scale).round() as usize).max(1);
+        let glyphs = self
+            .glyphs
+            .iter()
+            .map(|g| Glyph {
+                ch: g.ch,
+                mask: resample_mask(&g.mask, self.cell_w, self.cell_h, cw, ch),
+                coverage: g.coverage,
+                pattern: g.pattern,
+            })
+            .collect();
+        Self {
+            cell_w: cw,
+            cell_h: ch,
+            glyphs,
+            norm_coverage: self.norm_coverage.clone(),
+            lut: self.lut.clone(),
+            space: self.space,
+        }
+    }
+}
+
+/// Character cell size `(w, h)` in pixels for the built-in font at `px`.
+pub fn cell_size(px: f32) -> (usize, usize) {
+    GlyphAtlas::new(DEFAULT_FONT, px, " ").map_or((8, 16), |a| (a.cell_w, a.cell_h))
+}
+
+/// Area-average resample of a coverage mask.
+fn resample_mask(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    let mut out = vec![0u8; dw * dh];
+    for y in 0..dh {
+        let (y0, y1) = (
+            y * sh / dh,
+            ((y + 1) * sh / dh).max(y * sh / dh + 1).min(sh),
+        );
+        for x in 0..dw {
+            let (x0, x1) = (
+                x * sw / dw,
+                ((x + 1) * sw / dw).max(x * sw / dw + 1).min(sw),
+            );
+            let mut sum = 0u32;
+            for yy in y0..y1 {
+                for xx in x0..x1 {
+                    sum += src[yy * sw + xx] as u32;
+                }
+            }
+            out[y * dw + x] = (sum / ((y1 - y0) * (x1 - x0)) as u32) as u8;
+        }
+    }
+    out
 }
 
 fn make_glyph(ch: char, mask: Vec<u8>, w: usize, h: usize) -> Glyph {
@@ -378,13 +547,8 @@ fn make_glyph(ch: char, mask: Vec<u8>, w: usize, h: usize) -> Glyph {
 
 fn zero_mean_unit(v: &[f32; SUB_N]) -> [f32; SUB_N] {
     let mean = v.iter().sum::<f32>() / SUB_N as f32;
-    let mut out = [0f32; SUB_N];
-    let mut norm = 0.0;
-    for i in 0..SUB_N {
-        out[i] = v[i] - mean;
-        norm += out[i] * out[i];
-    }
-    let norm = norm.sqrt();
+    let mut out = v.map(|x| x - mean);
+    let norm = out.iter().map(|x| x * x).sum::<f32>().sqrt();
     if norm > 1e-4 {
         for o in &mut out {
             *o /= norm;
@@ -443,17 +607,62 @@ fn block_mask(ch: char, w: usize, h: usize) -> Option<Vec<u8>> {
 // Conversion
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Default)]
+/// One character cell: glyph index and the cell's average (adjusted) colour.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Cell {
-    pub glyph: u16,
-    pub fg: [u8; 3],
-    pub bg: [u8; 3],
+    pub glyph: u8,
+    pub color: [u8; 3],
 }
 
+#[derive(Clone)]
 pub struct CellGrid {
     pub cols: usize,
     pub rows: usize,
     pub cells: Vec<Cell>,
+}
+
+impl CellGrid {
+    /// LZ4-compressed form for the playback cache.
+    pub fn compress(&self) -> CompressedGrid {
+        let mut raw = Vec::with_capacity(self.cells.len() * 4);
+        for c in &self.cells {
+            raw.extend_from_slice(&[c.glyph, c.color[0], c.color[1], c.color[2]]);
+        }
+        CompressedGrid {
+            cols: self.cols,
+            rows: self.rows,
+            data: lz4_flex::compress_prepend_size(&raw),
+        }
+    }
+}
+
+pub struct CompressedGrid {
+    cols: usize,
+    rows: usize,
+    data: Vec<u8>,
+}
+
+impl CompressedGrid {
+    pub fn bytes(&self) -> usize {
+        self.data.len()
+    }
+    pub fn decompress(&self) -> CellGrid {
+        let raw = lz4_flex::decompress_size_prepended(&self.data).unwrap_or_default();
+        let cells = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| Cell {
+                glyph: c[0],
+                color: [c[1], c[2], c[3]],
+            })
+            .collect();
+        CellGrid {
+            cols: self.cols,
+            rows: self.rows,
+            cells,
+        }
+    }
 }
 
 /// Number of rows that keeps the source aspect ratio for a given column count.
@@ -463,41 +672,69 @@ pub fn grid_rows(cols: usize, src_w: usize, src_h: usize, atlas: &GlyphAtlas) ->
     (r.round() as usize).max(1)
 }
 
-/// Grid size `(cols, rows)` for a source of `src_w x src_h` after the aspect crop.
+/// Full (uncropped) grid size `(cols, rows)` for a source of `src_w x src_h`.
 pub fn grid_dims(s: &Settings, src_w: usize, src_h: usize, atlas: &GlyphAtlas) -> (usize, usize) {
-    let (_, _, w, h) = s.aspect.crop(src_w, src_h);
     let cols = s.columns.max(1);
-    (cols, grid_rows(cols, w, h, atlas))
+    (cols, grid_rows(cols, src_w, src_h, atlas))
 }
 
-/// Output image size for a grid, rounded up to even numbers (required by most video codecs).
-pub fn output_size(cols: usize, rows: usize, atlas: &GlyphAtlas) -> (usize, usize) {
-    let w = cols * atlas.cell_w;
-    let h = rows * atlas.cell_h;
+/// The cells `(col, row, cols, rows)` that remain after cropping a grid to `aspect`.
+pub fn visible_cells(
+    cols: usize,
+    rows: usize,
+    aspect: Aspect,
+    atlas: &GlyphAtlas,
+) -> (usize, usize, usize, usize) {
+    let (cw, ch) = (atlas.cell_w, atlas.cell_h);
+    let (x, y, w, h) = aspect.crop(cols * cw, rows * ch);
+    let vc = ((w as f64 / cw as f64).round() as usize).clamp(1, cols);
+    let vr = ((h as f64 / ch as f64).round() as usize).clamp(1, rows);
+    let c0 = ((x as f64 / cw as f64).round() as usize).min(cols - vc);
+    let r0 = ((y as f64 / ch as f64).round() as usize).min(rows - vr);
+    (c0, r0, vc, vr)
+}
+
+/// Output image size for a grid with `s`'s aspect crop, rounded up to even numbers.
+pub fn output_size(cols: usize, rows: usize, s: &Settings, atlas: &GlyphAtlas) -> (usize, usize) {
+    let (_, _, vc, vr) = visible_cells(cols, rows, s.aspect, atlas);
+    let w = vc * atlas.cell_w;
+    let h = vr * atlas.cell_h;
     (w + (w & 1), h + (h & 1))
 }
 
-/// Area-average `frame` into an `out_w x out_h` grid of linear 0..1 RGB.
-fn sample_grid(
-    frame: &RgbFrame,
-    (cx, cy, sw, sh): (usize, usize, usize, usize),
-    out_w: usize,
-    out_h: usize,
-) -> Vec<[f32; 3]> {
-    let fw = frame.width;
+/// Area-average `frame` into an `out_w x out_h` grid of 0..1 RGBA (alpha = 1 without a mask).
+fn sample_grid(frame: &RgbFrame, out_w: usize, out_h: usize) -> Vec<[f32; 4]> {
+    let (sw, sh) = (frame.width, frame.height);
+    let alpha = frame.alpha.as_deref();
+    // Fast path: the decoder already scaled the frame to the sample grid.
+    if (sw, sh) == (out_w, out_h) {
+        return (0..out_w * out_h)
+            .into_par_iter()
+            .map(|i| {
+                let p = &frame.data[i * 3..i * 3 + 3];
+                let a = alpha.map_or(1.0, |a| a[i] as f32 / 255.0);
+                [
+                    p[0] as f32 / 255.0,
+                    p[1] as f32 / 255.0,
+                    p[2] as f32 / 255.0,
+                    a,
+                ]
+            })
+            .collect();
+    }
     let span = |i: usize, src: usize, out: usize| {
         let a = i * src / out;
         let b = ((i + 1) * src / out).max(a + 1).min(src);
         (a, b)
     };
     let xs: Vec<(usize, usize)> = (0..out_w).map(|i| span(i, sw, out_w)).collect();
-    let mut out = vec![[0f32; 3]; out_w * out_h];
+    let mut out = vec![[0f32; 4]; out_w * out_h];
     out.par_chunks_mut(out_w).enumerate().for_each(|(oy, row)| {
         let (y0, y1) = span(oy, sh, out_h);
-        let mut acc = vec![[0u32; 3]; out_w];
+        let mut acc = vec![[0u32; 4]; out_w];
         for y in y0..y1 {
-            let row_start = ((cy + y) * fw + cx) * 3;
-            let src = &frame.data[row_start..row_start + sw * 3];
+            let src = &frame.data[y * sw * 3..(y + 1) * sw * 3];
+            let arow = alpha.map(|a| &a[y * sw..(y + 1) * sw]);
             for (ox, &(x0, x1)) in xs.iter().enumerate() {
                 let a = &mut acc[ox];
                 for p in src[x0 * 3..x1 * 3].as_chunks::<3>().0 {
@@ -505,16 +742,16 @@ fn sample_grid(
                     a[1] += p[1] as u32;
                     a[2] += p[2] as u32;
                 }
+                a[3] += match arow {
+                    Some(r) => r[x0..x1].iter().map(|&v| v as u32).sum(),
+                    None => 255 * (x1 - x0) as u32,
+                };
             }
         }
         let rows = (y1 - y0) as f32;
         for (ox, o) in row.iter_mut().enumerate() {
             let n = rows * (xs[ox].1 - xs[ox].0) as f32 * 255.0;
-            *o = [
-                acc[ox][0] as f32 / n,
-                acc[ox][1] as f32 / n,
-                acc[ox][2] as f32 / n,
-            ];
+            *o = acc[ox].map(|v| v as f32 / n);
         }
     });
     out
@@ -569,13 +806,23 @@ fn scale(c: [u8; 3], k: f32) -> [f32; 3] {
     c.map(|v| v as f32 / 255.0 * k)
 }
 
-/// Convert a source frame into a grid of coloured characters.
+/// Convert a source frame into a (full, uncropped) grid of glyphs + colours.
 pub fn convert(frame: &RgbFrame, s: &Settings, atlas: &GlyphAtlas) -> CellGrid {
-    let cols = s.columns.max(1);
-    let crop = s.aspect.crop(frame.width, frame.height);
-    let rows = grid_rows(cols, crop.2, crop.3, atlas);
+    let (cols, rows) = grid_dims(s, frame.width, frame.height, atlas);
+    convert_sized(frame, cols, rows, s, atlas)
+}
+
+/// Like `convert`, with an explicit grid size. Frames decoded at `sample_size` use this,
+/// since their pixel aspect no longer matches the source.
+pub fn convert_sized(
+    frame: &RgbFrame,
+    cols: usize,
+    rows: usize,
+    s: &Settings,
+    atlas: &GlyphAtlas,
+) -> CellGrid {
     let gw = cols * SUB_W;
-    let samples = sample_grid(frame, crop, gw, rows * SUB_H);
+    let samples = sample_grid(frame, gw, rows * SUB_H);
     let adj = Adjust::new(s);
 
     let mut cells = vec![Cell::default(); cols * rows];
@@ -583,15 +830,27 @@ pub fn convert(frame: &RgbFrame, s: &Settings, atlas: &GlyphAtlas) -> CellGrid {
         let mut px = [[0f32; 3]; SUB_N];
         let mut lum = [0f32; SUB_N];
         for (c, cell) in row.iter_mut().enumerate() {
+            let mut alpha = 0.0;
             for sy in 0..SUB_H {
                 let base = (r * SUB_H + sy) * gw + c * SUB_W;
                 for sx in 0..SUB_W {
                     let i = sy * SUB_W + sx;
-                    px[i] = adj.apply(samples[base + sx]);
+                    let [cr, cg, cb, a] = samples[base + sx];
+                    // Removed background fades to black after the adjustments,
+                    // so "invert" can't turn it white.
+                    px[i] = adj.apply([cr, cg, cb]).map(|v| v * a);
                     lum[i] = luma(px[i]);
+                    alpha += a;
                 }
             }
-            *cell = char_cell(&px, &lum, s, atlas);
+            *cell = if alpha / (SUB_N as f32) < ALPHA_CUTOFF {
+                Cell {
+                    glyph: atlas.space,
+                    color: [0, 0, 0],
+                }
+            } else {
+                char_cell(&px, &lum, s, atlas)
+            };
         }
     });
     CellGrid { cols, rows, cells }
@@ -608,41 +867,24 @@ fn mean(px: &[[f32; 3]]) -> [f32; 3] {
     m.map(|v| v / n)
 }
 
-fn tone(c: [f32; 3], s: &Settings) -> [f32; 3] {
-    match s.color_mode {
-        ColorMode::Color => c,
-        ColorMode::Grayscale => [luma(c); 3],
-        ColorMode::Mono => scale(s.mono_color, luma(c)),
-    }
-}
-
 fn char_cell(px: &[[f32; 3]; SUB_N], lum: &[f32; SUB_N], s: &Settings, atlas: &GlyphAtlas) -> Cell {
     let avg = mean(px);
     let m = lum.iter().sum::<f32>() / SUB_N as f32;
 
     let glyph = if s.render_mode == RenderMode::Shape && s.detail > 0.0 {
         // Local contrast decides how much shape matters: flat areas fall back to the ramp.
-        let mut dev = [0f32; SUB_N];
-        let mut var = 0.0;
-        for i in 0..SUB_N {
-            dev[i] = lum[i] - m;
-            var += dev[i] * dev[i];
-        }
+        let dev = lum.map(|l| l - m);
+        let var: f32 = dev.iter().map(|d| d * d).sum();
         let std = (var / SUB_N as f32).sqrt();
-        // Shape weight ramps up quickly with local contrast, so most textured cells
-        // get shape-matched glyphs and only truly flat areas use the plain ramp.
         let w = s.detail * SHAPE_WEIGHT * (std / SHAPE_FULL_STD).min(1.0);
         if std < SHAPE_MIN_STD || w < 0.02 {
-            atlas.lut[(m * 255.0) as usize] as usize
+            atlas.lut[(m.clamp(0.0, 1.0) * 255.0) as usize]
         } else {
             let inv = 1.0 / var.sqrt();
             let mut best = 0;
             let mut best_score = f32::MAX;
             for (gi, g) in atlas.glyphs.iter().enumerate() {
-                let mut ncc = 0.0;
-                for i in 0..SUB_N {
-                    ncc += g.pattern[i] * dev[i];
-                }
+                let ncc: f32 = g.pattern.iter().zip(&dev).map(|(p, d)| p * d).sum();
                 let db = atlas.norm_coverage[gi] - m;
                 let score = BRIGHTNESS_WEIGHT * db * db - w * ncc * inv;
                 if score < best_score {
@@ -650,12 +892,22 @@ fn char_cell(px: &[[f32; 3]; SUB_N], lum: &[f32; SUB_N], s: &Settings, atlas: &G
                     best = gi;
                 }
             }
-            best
+            best as u8
         }
     } else {
-        atlas.lut[(m.clamp(0.0, 1.0) * 255.0) as usize] as usize
+        atlas.lut[(m.clamp(0.0, 1.0) * 255.0) as usize]
     };
+    Cell {
+        glyph,
+        color: to_u8(avg),
+    }
+}
 
+/// Foreground and background colour for a cell, from the colour settings.
+#[inline]
+fn cell_colors(c: [u8; 3], s: &Settings) -> ([u8; 3], [u8; 3]) {
+    let avg = scale(c, 1.0);
+    let m = luma(avg);
     // Foreground: the cell colour, optionally pushed towards full brightness so thin
     // glyph strokes still show the hue.
     let fg = match s.color_mode {
@@ -669,94 +921,79 @@ fn char_cell(px: &[[f32; 3]; SUB_N], lum: &[f32; SUB_N], s: &Settings, atlas: &G
     };
     let bg = match s.bg_mode {
         BgMode::Solid => scale(s.bg_color, 1.0),
-        BgMode::Tinted => tone(avg, s).map(|v| v * s.bg_tint),
+        BgMode::Tinted => match s.color_mode {
+            ColorMode::Color => avg,
+            ColorMode::Grayscale => [m; 3],
+            ColorMode::Mono => scale(s.mono_color, m),
+        }
+        .map(|v| v * s.bg_tint),
     };
-    Cell {
-        glyph: glyph as u16,
-        fg: to_u8(fg),
-        bg: to_u8(bg),
-    }
+    (to_u8(fg), to_u8(bg))
 }
 
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
 
-/// Paint the grid into an RGB24 buffer of `out_w x out_h` (may be larger than the grid;
-/// the padding is filled with `pad`).
-pub fn render(
-    grid: &CellGrid,
-    atlas: &GlyphAtlas,
-    out_w: usize,
-    out_h: usize,
-    pad: [u8; 3],
-) -> Vec<u8> {
+/// Paint the aspect-cropped grid into an RGB24 image (even dimensions).
+pub fn render(grid: &CellGrid, s: &Settings, atlas: &GlyphAtlas) -> RgbFrame {
+    let (c0, r0, vc, vr) = visible_cells(grid.cols, grid.rows, s.aspect, atlas);
     let (cw, ch) = (atlas.cell_w, atlas.cell_h);
+    let (w, h) = (vc * cw, vr * ch);
+    let (out_w, out_h) = (w + (w & 1), h + (h & 1));
+    let pad = if s.bg_mode == BgMode::Solid {
+        s.bg_color
+    } else {
+        [0, 0, 0]
+    };
     let mut out = vec![0u8; out_w * out_h * 3];
     out.par_chunks_mut(out_w * 3)
         .enumerate()
         .for_each(|(y, line)| {
             let r = y / ch;
-            if r >= grid.rows {
+            if r >= vr {
                 for p in line.as_chunks_mut::<3>().0 {
                     p.copy_from_slice(&pad);
                 }
                 return;
             }
             let yy = y % ch;
-            let cells = &grid.cells[r * grid.cols..(r + 1) * grid.cols];
-            for (c, cell) in cells.iter().enumerate() {
+            let start = (r0 + r) * grid.cols + c0;
+            for (c, cell) in grid.cells[start..start + vc].iter().enumerate() {
+                let (fg, bg) = cell_colors(cell.color, s);
                 let dst = &mut line[c * cw * 3..(c + 1) * cw * 3];
                 let mask = &atlas.glyphs[cell.glyph as usize].mask[yy * cw..(yy + 1) * cw];
                 for (p, &a) in dst.as_chunks_mut::<3>().0.iter_mut().zip(mask) {
                     let a = a as u32;
-                    for k in 0..3 {
-                        p[k] = ((cell.bg[k] as u32 * (255 - a) + cell.fg[k] as u32 * a + 127) / 255)
-                            as u8;
-                    }
+                    *p = [0, 1, 2]
+                        .map(|k| ((bg[k] as u32 * (255 - a) + fg[k] as u32 * a + 127) / 255) as u8);
                 }
             }
-            for p in line[grid.cols * cw * 3..].as_chunks_mut::<3>().0 {
+            for p in line[vc * cw * 3..].as_chunks_mut::<3>().0 {
                 p.copy_from_slice(&pad);
             }
         });
+    RgbFrame::new(out_w, out_h, out)
+}
+
+/// Plain-text version of the (aspect-cropped) grid, without colour.
+pub fn to_text(grid: &CellGrid, s: &Settings, atlas: &GlyphAtlas) -> String {
+    let (c0, r0, vc, vr) = visible_cells(grid.cols, grid.rows, s.aspect, atlas);
+    let mut out = String::with_capacity((vc + 1) * vr);
+    for r in r0..r0 + vr {
+        for c in c0..c0 + vc {
+            out.push(atlas.glyphs[grid.cells[r * grid.cols + c].glyph as usize].ch);
+        }
+        out.push('\n');
+    }
     out
 }
 
-/// Plain-text version of the grid (no colour).
-pub fn to_text(grid: &CellGrid, atlas: &GlyphAtlas) -> String {
-    let mut s = String::with_capacity((grid.cols + 1) * grid.rows);
-    for r in 0..grid.rows {
-        for c in 0..grid.cols {
-            let cell = &grid.cells[r * grid.cols + c];
-            s.push(atlas.glyphs[cell.glyph as usize].ch);
-        }
-        s.push('\n');
-    }
-    s
-}
-
-/// Convenience: full frame -> rendered RGB image at even dimensions.
+/// Convenience: full frame -> grid + rendered RGB image.
 pub fn frame_to_image(frame: &RgbFrame, s: &Settings, atlas: &GlyphAtlas) -> (CellGrid, RgbFrame) {
     let grid = convert(frame, s, atlas);
-    let img = grid_to_image(&grid, s, atlas);
+    let img = render(&grid, s, atlas);
     (grid, img)
-}
-
-/// Render an already-converted grid at even dimensions.
-pub fn grid_to_image(grid: &CellGrid, s: &Settings, atlas: &GlyphAtlas) -> RgbFrame {
-    let (w, h) = output_size(grid.cols, grid.rows, atlas);
-    let pad = if s.bg_mode == BgMode::Solid {
-        s.bg_color
-    } else {
-        [0, 0, 0]
-    };
-    let data = render(grid, atlas, w, h, pad);
-    RgbFrame {
-        width: w,
-        height: h,
-        data,
-    }
 }
 
 #[cfg(test)]
@@ -771,10 +1008,7 @@ mod tests {
         assert_eq!(Aspect::Ultra21x9.crop(1920, 1080), (0, 128, 1920, 823));
     }
 
-    #[test]
-    fn shape_and_brightness_differ_on_edges() {
-        let atlas = GlyphAtlas::new(DEFAULT_FONT, 14.0, &Charset::Full.chars("")).unwrap();
-        // A diagonal edge: white above the diagonal, black below.
+    fn diagonal_frame() -> RgbFrame {
         let (w, h) = (400, 400);
         let mut data = vec![0u8; w * h * 3];
         for y in 0..h {
@@ -784,22 +1018,63 @@ mod tests {
                 }
             }
         }
-        let frame = RgbFrame {
-            width: w,
-            height: h,
-            data,
-        };
+        RgbFrame::new(w, h, data)
+    }
+
+    #[test]
+    fn shape_and_brightness_differ_on_edges() {
+        let atlas = GlyphAtlas::new(DEFAULT_FONT, 14.0, &Charset::Full.chars("")).unwrap();
+        let frame = diagonal_frame();
         let mut s = Settings {
             columns: 40,
             ..Settings::default()
         };
         s.render_mode = RenderMode::Shape;
-        let shape = to_text(&convert(&frame, &s, &atlas), &atlas);
+        let shape = to_text(&convert(&frame, &s, &atlas), &s, &atlas);
         s.render_mode = RenderMode::Brightness;
-        let bright = to_text(&convert(&frame, &s, &atlas), &atlas);
+        let bright = to_text(&convert(&frame, &s, &atlas), &s, &atlas);
         assert_ne!(shape, bright);
         // Shape mode traces the edge with a few consistent glyphs; the ramp scatters letters.
         let distinct = |t: &str| t.chars().collect::<HashSet<_>>().len();
         assert!(distinct(&shape) < distinct(&bright), "{shape}\n{bright}");
+    }
+
+    #[test]
+    fn compression_round_trips() {
+        let atlas = GlyphAtlas::new(DEFAULT_FONT, 14.0, &Charset::Full.chars("")).unwrap();
+        let grid = convert(&diagonal_frame(), &Settings::default(), &atlas);
+        let packed = grid.compress();
+        assert!(packed.bytes() < grid.cells.len() * 4);
+        assert_eq!(packed.decompress().cells, grid.cells);
+    }
+
+    #[test]
+    fn aspect_crop_on_grid() {
+        let atlas = GlyphAtlas::new(DEFAULT_FONT, 14.0, &Charset::Full.chars("")).unwrap();
+        let (_, _, vc, vr) = visible_cells(200, 53, Aspect::Square, &atlas);
+        let (w, h) = (vc * atlas.cell_w, vr * atlas.cell_h);
+        assert!((w as f64 / h as f64 - 1.0).abs() < 0.05, "{w}x{h}");
+    }
+
+    #[test]
+    fn removed_background_is_blank() {
+        let atlas = GlyphAtlas::new(DEFAULT_FONT, 14.0, &Charset::Full.chars("")).unwrap();
+        let mut frame = RgbFrame::new(80, 80, vec![200; 80 * 80 * 3]);
+        frame.alpha = Some(Arc::new(vec![0; 80 * 80]));
+        let s = Settings {
+            columns: 10,
+            invert: true,
+            ..Settings::default()
+        };
+        let text = to_text(&convert(&frame, &s, &atlas), &s, &atlas);
+        assert!(text.chars().all(|c| c == ' ' || c == '\n'));
+    }
+
+    #[test]
+    fn scaled_atlas_keeps_glyph_order() {
+        let atlas = GlyphAtlas::new(DEFAULT_FONT, 14.0, &Charset::Full.chars("")).unwrap();
+        let small = atlas.scaled(0.5);
+        assert_eq!(small.glyphs.len(), atlas.glyphs.len());
+        assert_eq!(small.cell_w, (atlas.cell_w as f32 * 0.5).round() as usize);
     }
 }

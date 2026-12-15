@@ -119,8 +119,9 @@ impl VideoInfo {
         (even(w), even(h))
     }
 
-    fn scale_filter(&self) -> String {
-        let (w, h) = self.decode_size();
+    /// Scale filter to `size`, or to `decode_size` when `None`.
+    fn scale_filter(&self, size: Option<(usize, usize)>) -> String {
+        let (w, h) = size.unwrap_or_else(|| self.decode_size());
         format!("scale={w}:{h}:flags=area,setsar=1")
     }
 }
@@ -214,9 +215,9 @@ pub fn probe(path: &Path) -> Result<VideoInfo> {
 // Decoding
 // ---------------------------------------------------------------------------
 
-/// Grab a single frame at `time` seconds.
-pub fn grab_frame(info: &VideoInfo, time: f64) -> Result<RgbFrame> {
-    let (w, h) = info.decode_size();
+/// Grab a single frame at `time` seconds, scaled to `size` (default: `decode_size`).
+pub fn grab_frame(info: &VideoInfo, time: f64, size: Option<(usize, usize)>) -> Result<RgbFrame> {
+    let (w, h) = size.unwrap_or_else(|| info.decode_size());
     let mut t = time.clamp(0.0, (info.duration - 1.0 / info.fps).max(0.0));
     for _ in 0..3 {
         let mut cmd = command("ffmpeg");
@@ -227,18 +228,21 @@ pub fn grab_frame(info: &VideoInfo, time: f64) -> Result<RgbFrame> {
         let out = cmd
             .arg("-i")
             .arg(&info.path)
-            .args(["-frames:v", "1", "-an", "-sn", "-vf", &info.scale_filter()])
+            .args([
+                "-frames:v",
+                "1",
+                "-an",
+                "-sn",
+                "-vf",
+                &info.scale_filter(size),
+            ])
             .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
             .output()
             .context("could not run ffmpeg")?;
         if out.stdout.len() >= w * h * 3 {
             let mut data = out.stdout;
             data.truncate(w * h * 3);
-            return Ok(RgbFrame {
-                width: w,
-                height: h,
-                data,
-            });
+            return Ok(RgbFrame::new(w, h, data));
         }
         if t <= 0.0 {
             bail!(
@@ -261,20 +265,22 @@ pub struct FrameReader {
 }
 
 impl FrameReader {
-    /// `realtime` paces output at the video's native speed (for playback).
+    /// `realtime` paces output at the video's native speed (for playback). `size` scales
+    /// frames to an exact size (default: `decode_size`).
     pub fn spawn(
         info: &VideoInfo,
         start: f64,
         duration: Option<f64>,
         fps: Option<f64>,
         realtime: bool,
+        size: Option<(usize, usize)>,
     ) -> Result<Self> {
-        let (width, height) = info.decode_size();
+        let (width, height) = size.unwrap_or_else(|| info.decode_size());
         let mut vf = String::new();
         if let Some(f) = fps {
             vf.push_str(&format!("fps={f},"));
         }
-        vf.push_str(&info.scale_filter());
+        vf.push_str(&info.scale_filter(size));
 
         let mut cmd = command("ffmpeg");
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
@@ -316,11 +322,7 @@ impl FrameReader {
     pub fn next_frame(&mut self) -> Result<Option<RgbFrame>> {
         let mut data = vec![0u8; self.width * self.height * 3];
         match self.stdout.read_exact(&mut data) {
-            Ok(()) => Ok(Some(RgbFrame {
-                width: self.width,
-                height: self.height,
-                data,
-            })),
+            Ok(()) => Ok(Some(RgbFrame::new(self.width, self.height, data))),
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
                 let _ = self.child.lock().unwrap().wait();
                 let err = self.stderr.lock().unwrap().clone();
