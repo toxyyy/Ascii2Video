@@ -168,9 +168,11 @@ pub fn probe(path: &Path) -> Result<VideoInfo> {
         .as_str()
         .and_then(|s| s.split_once(':'))
         && let (Ok(a), Ok(b)) = (a.parse::<f64>(), b.parse::<f64>())
-            && a > 0.0 && b > 0.0 {
-                width *= a / b;
-            }
+        && a > 0.0
+        && b > 0.0
+    {
+        width *= a / b;
+    }
     let rotation = v["side_data_list"]
         .as_array()
         .and_then(|l| l.iter().find_map(|d| num(&d["rotation"])))

@@ -1,5 +1,5 @@
 [package]
-name = "ascii-video"
+name = "ascii2video"
 version = "0.1.0"
 edition = "2024"
 description = "Convert videos into high-detail coloured ASCII art videos"

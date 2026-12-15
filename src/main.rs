@@ -4,6 +4,7 @@ mod app;
 mod ascii;
 mod jobs;
 mod video;
+mod widgets;
 
 use eframe::egui;
 
@@ -19,48 +20,74 @@ fn main() -> eframe::Result {
     let initial = args.first().map(std::path::PathBuf::from);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("ASCII Video")
+            .with_title("Ascii2Video")
             .with_inner_size([1400.0, 900.0])
             .with_min_inner_size([900.0, 600.0])
+            .with_decorations(false)
+            .with_resizable(true)
+            .with_icon(std::sync::Arc::new(widgets::app_icon(64)))
             .with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native(
-        "ascii-video",
+        "ascii2video",
         options,
         Box::new(move |cc| Ok(Box::new(app::AsciiApp::new(cc, initial)))),
     )
 }
 
-/// `ascii-video --headless <input> <output.png|output.mp4> [time-seconds | encoder] [444]`
+/// `ascii2video --headless <input> <output.png|output.mp4> [options…]`
 ///
-/// Renders with default settings: a single frame to PNG, or the whole video to MP4.
+/// Options (any order): a number = frame time in seconds (PNG only), `shape` / `brightness`
+/// = render mode, `16:9` `9:16` `1:1` `4:3` `21:9` = aspect ratio, an encoder name
+/// (`libx264`, `h264_nvenc`, `libx265`, `hevc_nvenc`), `444` = 4:4:4 chroma.
 fn headless(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
     let [input, output, rest @ ..] = args else {
-        anyhow::bail!("usage: ascii-video --headless <input> <output.png|output.mp4> [time]");
+        anyhow::bail!("usage: ascii2video --headless <input> <output.png|output.mp4> [options]");
     };
     let (input, output) = (
         std::path::Path::new(input),
         std::path::PathBuf::from(output),
     );
-    let settings = ascii::Settings::default();
+    let mut settings = ascii::Settings::default();
+    let mut opts = video::EncodeOptions::default();
+    let mut time = 0.0;
+    for a in rest.iter().filter_map(|a| a.to_str()) {
+        if let Ok(t) = a.parse::<f64>() {
+            time = t;
+        } else if a == "shape" {
+            settings.render_mode = ascii::RenderMode::Shape;
+        } else if a == "brightness" {
+            settings.render_mode = ascii::RenderMode::Brightness;
+        } else if a == "444" {
+            opts.chroma444 = true;
+        } else if let Some(r) = ascii::Aspect::ALL.into_iter().find(|r| r.label() == a) {
+            settings.aspect = r;
+        } else if let Some(c) = video::VideoCodec::ALL
+            .into_iter()
+            .find(|c| c.ffmpeg_name() == a)
+        {
+            opts.codec = c;
+        } else {
+            anyhow::bail!("unknown option: {a}");
+        }
+    }
     let atlas = Arc::new(ascii::GlyphAtlas::new(
         ascii::DEFAULT_FONT,
         settings.font_size,
         &settings.charset.chars(""),
     )?);
     let info = video::probe(input)?;
+    if info.is_still() {
+        settings.aspect = ascii::Aspect::Source;
+    }
     let is_png = output
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("png"));
     if is_png {
-        let t: f64 = rest
-            .first()
-            .and_then(|s| s.to_str()?.parse().ok())
-            .unwrap_or(0.0);
-        let frame = video::grab_frame(&info, t)?;
+        let frame = video::grab_frame(&info, time)?;
         let t0 = std::time::Instant::now();
         let (_, img) = ascii::frame_to_image(&frame, &settings, &atlas);
         eprintln!(
@@ -77,18 +104,6 @@ fn headless(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
             image::ColorType::Rgb8,
         )?;
         return Ok(());
-    }
-    // Optional extra args for video output: encoder name and/or "444".
-    let mut opts = video::EncodeOptions::default();
-    for a in rest.iter().filter_map(|a| a.to_str()) {
-        if a == "444" {
-            opts.chroma444 = true;
-        } else if let Some(c) = video::VideoCodec::ALL
-            .into_iter()
-            .find(|c| c.ffmpeg_name() == a)
-        {
-            opts.codec = c;
-        }
     }
     let job = jobs::ExportJob::start(
         jobs::ExportRequest {

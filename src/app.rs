@@ -3,24 +3,37 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossbeam_channel::{Receiver, bounded};
 use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions, Vec2};
 
 use crate::ascii::{
-    self, BgMode, CellGrid, Charset, ColorMode, GlyphAtlas, RenderMode, RgbFrame, Settings,
+    self, Aspect, BgMode, CellGrid, Charset, ColorMode, GlyphAtlas, RenderMode, RgbFrame, Settings,
 };
-use crate::jobs::{ExportJob, ExportRequest, Player};
+use crate::jobs::{self, ExportJob, ExportRequest, Player, Prerender};
 use crate::video::{self, EncodeOptions, VideoCodec, VideoInfo};
+use crate::widgets::{self, ACCENT, Icon, IconButton};
 
-const VIDEO_EXTS: &[&str] = &[
+const MEDIA_EXTS: &[&str] = &[
     "mp4", "mkv", "mov", "avi", "webm", "m4v", "wmv", "flv", "mpg", "mpeg", "ts", "gif", "png",
     "jpg", "jpeg", "webp", "bmp",
 ];
 
-type AtlasKey = (u32, Option<String>, String);
+/// How far the skip buttons jump.
+const SKIP_SECONDS: f64 = 5.0;
+/// Wait this long after the last settings change before re-rendering the video.
+const RERENDER_DEBOUNCE: Duration = Duration::from_millis(300);
+
+type AtlasKey = (u32, String);
+
+/// Playback from the pre-rendered cache.
+struct CachedPlayback {
+    started: Instant,
+    start_time: f64,
+    shown_index: Option<usize>,
+}
 
 pub struct AsciiApp {
     settings: Settings,
@@ -28,13 +41,20 @@ pub struct AsciiApp {
 
     atlas: Arc<GlyphAtlas>,
     atlas_key: AtlasKey,
-    font_error: Option<String>,
 
     video: Option<VideoInfo>,
     source: Option<RgbFrame>,
     time: f64,
     want_time: Option<f64>,
     grab_rx: Option<Receiver<(f64, Result<RgbFrame>)>>,
+
+    /// Pre-rendered character grids for the whole video.
+    prerender: Option<Prerender>,
+    /// The cache would be too large: use streaming playback instead.
+    prerender_too_big: bool,
+    last_settings_change: Instant,
+    playback: Option<CachedPlayback>,
+    /// Fallback streaming player (when the video is too long to pre-render).
     player: Option<Player>,
 
     texture: Option<TextureHandle>,
@@ -42,7 +62,7 @@ pub struct AsciiApp {
     show_original: bool,
     fit: bool,
     dirty: bool,
-    last_grid: Option<CellGrid>,
+    last_grid: Option<Arc<CellGrid>>,
     last_image: Option<RgbFrame>,
     convert_ms: f32,
 
@@ -66,7 +86,7 @@ impl AsciiApp {
             .and_then(|s| eframe::get_value(s, "encode"))
             .unwrap_or_default();
 
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        widgets::apply_theme(&cc.egui_ctx);
 
         let nvenc = Arc::new(Mutex::new(None));
         let ffmpeg_ok = video::ffmpeg_available();
@@ -86,20 +106,23 @@ impl AsciiApp {
         let atlas = GlyphAtlas::new(
             ascii::DEFAULT_FONT,
             settings.font_size,
-            &settings.charset.chars(""),
+            &settings.charset.chars(&settings.custom_chars),
         )
         .expect("built-in font must load");
         let mut app = Self {
+            atlas_key: settings.atlas_key(),
             settings,
             encode,
             atlas: Arc::new(atlas),
-            atlas_key: (0, None, String::new()),
-            font_error: None,
             video: None,
             source: None,
             time: 0.0,
             want_time: None,
             grab_rx: None,
+            prerender: None,
+            prerender_too_big: false,
+            last_settings_change: Instant::now(),
+            playback: None,
             player: None,
             texture: None,
             original_tex: None,
@@ -115,7 +138,6 @@ impl AsciiApp {
             ffmpeg_ok,
             nvenc,
         };
-        app.rebuild_atlas();
         if let Some(p) = initial {
             app.open(&p, &cc.egui_ctx);
         }
@@ -124,53 +146,55 @@ impl AsciiApp {
 
     // -- state helpers ------------------------------------------------------
 
+    fn is_still(&self) -> bool {
+        self.video.as_ref().is_some_and(|v| v.is_still())
+    }
+
+    fn is_video(&self) -> bool {
+        self.video.as_ref().is_some_and(|v| !v.is_still())
+    }
+
+    fn is_playing(&self) -> bool {
+        self.playback.is_some() || self.player.is_some()
+    }
+
+    /// Settings actually used for conversion (stills ignore the aspect option).
+    fn effective_settings(&self) -> Settings {
+        let mut s = self.settings.clone();
+        if !self.is_video() {
+            s.aspect = Aspect::Source;
+        }
+        s
+    }
+
     fn rebuild_atlas(&mut self) {
         let key = self.settings.atlas_key();
         if key == self.atlas_key {
             return;
         }
-        let font_bytes = match &self.settings.font_path {
-            Some(p) => match std::fs::read(p) {
-                Ok(b) => Some(b),
-                Err(e) => {
-                    self.font_error = Some(format!("Could not read font: {e}"));
-                    None
-                }
-            },
-            None => None,
-        };
-        let bytes = font_bytes.as_deref().unwrap_or(ascii::DEFAULT_FONT);
-        match GlyphAtlas::new(bytes, self.settings.font_size, &key.2) {
-            Ok(a) => {
-                self.atlas = Arc::new(a);
-                if font_bytes.is_some() || self.settings.font_path.is_none() {
-                    self.font_error = None;
-                }
-            }
-            Err(e) => {
-                self.font_error = Some(format!("{e:#}"));
-                self.settings.font_path = None;
-                if let Ok(a) = GlyphAtlas::new(ascii::DEFAULT_FONT, self.settings.font_size, &key.2)
-                {
-                    self.atlas = Arc::new(a);
-                }
-            }
+        if let Ok(a) = GlyphAtlas::new(ascii::DEFAULT_FONT, self.settings.font_size, &key.1) {
+            self.atlas = Arc::new(a);
         }
-        self.atlas_key = self.settings.atlas_key();
+        self.atlas_key = key;
         self.dirty = true;
     }
 
     fn open(&mut self, path: &Path, ctx: &egui::Context) {
-        self.player = None;
+        self.stop_playback();
+        self.prerender = None;
+        self.prerender_too_big = false;
         match video::probe(path) {
             Ok(info) => {
                 self.range = (0.0, info.duration);
                 self.time = 0.0;
                 self.video = Some(info);
                 self.source = None;
+                self.texture = None;
                 self.last_grid = None;
                 self.last_image = None;
                 self.message = None;
+                // Start pre-rendering right away (no debounce on open).
+                self.last_settings_change = Instant::now() - RERENDER_DEBOUNCE;
                 self.request_frame(0.0, ctx);
             }
             Err(e) => {
@@ -203,15 +227,21 @@ impl AsciiApp {
 
     fn poll(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.grab_rx
-            && let Ok((_, res)) = rx.try_recv() {
-                self.grab_rx = None;
-                match res {
-                    Ok(f) => {
-                        self.set_source(f, ctx);
+            && let Ok((_, res)) = rx.try_recv()
+        {
+            self.grab_rx = None;
+            match res {
+                Ok(f) => {
+                    // While playing from the cache the source frame is only kept for later edits.
+                    let playing_cache = self.playback.is_some();
+                    self.set_source(f, ctx);
+                    if playing_cache {
+                        self.dirty = false;
                     }
-                    Err(e) => self.message = Some((format!("{e:#}"), true)),
                 }
+                Err(e) => self.message = Some((format!("{e:#}"), true)),
             }
+        }
         self.pump_grab(ctx);
 
         if let Some(p) = &self.player {
@@ -227,24 +257,64 @@ impl AsciiApp {
         }
 
         if let Some(job) = &self.export
-            && job.progress.finished.load(Ordering::Relaxed) {
-                let p = &job.progress;
-                self.message = Some(if let Some(e) = p.error.lock().unwrap().clone() {
-                    (format!("Export failed: {e}"), true)
-                } else if p.cancel.load(Ordering::Relaxed) {
-                    ("Export cancelled.".into(), false)
-                } else {
-                    (
-                        format!(
-                            "Exported {} in {:.1}s",
-                            job.out.display(),
-                            *p.elapsed_secs.lock().unwrap()
-                        ),
-                        false,
-                    )
-                });
-                self.export = None;
-            }
+            && job.progress.finished.load(Ordering::Relaxed)
+        {
+            let p = &job.progress;
+            self.message = Some(if let Some(e) = p.error.lock().unwrap().clone() {
+                (format!("Export failed: {e}"), true)
+            } else if p.cancel.load(Ordering::Relaxed) {
+                ("Export cancelled.".into(), false)
+            } else {
+                (
+                    format!(
+                        "Exported {} in {:.1}s",
+                        job.out.display(),
+                        *p.elapsed_secs.lock().unwrap()
+                    ),
+                    false,
+                )
+            });
+            self.export = None;
+        }
+
+        if let Some(p) = &self.prerender
+            && let Some(e) = p.error.lock().unwrap().take()
+        {
+            self.message = Some((format!("Pre-render failed: {e}"), true));
+        }
+    }
+
+    /// Keeps the pre-render cache in step with the current settings.
+    fn update_prerender(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.video.clone() else {
+            return;
+        };
+        if info.is_still() || !self.ffmpeg_ok || self.export.is_some() {
+            return;
+        }
+        let eff = self.effective_settings();
+        if self.prerender.as_ref().is_some_and(|p| p.settings == eff) {
+            return;
+        }
+        // Settings changed: the old cache is useless, stop it now.
+        if self.prerender.is_some() {
+            self.prerender = None;
+            self.playback = None;
+        }
+        let since = self.last_settings_change.elapsed();
+        if since < RERENDER_DEBOUNCE {
+            ctx.request_repaint_after(RERENDER_DEBOUNCE - since);
+            return;
+        }
+        let bytes = jobs::prerender_bytes(&info, &eff, &self.atlas);
+        self.prerender_too_big = bytes > jobs::PRERENDER_LIMIT_BYTES;
+        if self.prerender_too_big {
+            return;
+        }
+        match Prerender::start(&info, eff, self.atlas.clone(), ctx.clone()) {
+            Ok(p) => self.prerender = Some(p),
+            Err(e) => self.message = Some((format!("{e:#}"), true)),
+        }
     }
 
     fn set_source(&mut self, f: RgbFrame, ctx: &egui::Context) {
@@ -261,16 +331,7 @@ impl AsciiApp {
         self.dirty = true;
     }
 
-    fn refresh_preview(&mut self, ctx: &egui::Context) {
-        if !self.dirty {
-            return;
-        }
-        self.dirty = false;
-        let Some(src) = &self.source else { return };
-        let t0 = Instant::now();
-        let (grid, img) = ascii::frame_to_image(src, &self.settings, &self.atlas);
-        self.convert_ms = t0.elapsed().as_secs_f32() * 1000.0;
-
+    fn upload(&mut self, ctx: &egui::Context, grid: Arc<CellGrid>, img: RgbFrame) {
         // Very large outputs can exceed the GPU texture limit; shrink just the preview.
         let max = ctx.input(|i| i.max_texture_side).max(2048);
         let shown = downscale_to_fit(&img, max);
@@ -289,35 +350,131 @@ impl AsciiApp {
         self.last_image = Some(img);
     }
 
+    /// Converts the current source frame live (used when paused and while editing).
+    fn refresh_preview(&mut self, ctx: &egui::Context) {
+        if !self.dirty || self.playback.is_some() {
+            return;
+        }
+        self.dirty = false;
+        let Some(src) = &self.source else { return };
+        let s = self.effective_settings();
+        let t0 = Instant::now();
+        let (grid, img) = ascii::frame_to_image(src, &s, &self.atlas);
+        self.convert_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        self.upload(ctx, Arc::new(grid), img);
+    }
+
+    /// Advances cached playback and paints the matching pre-rendered grid.
+    fn step_playback(&mut self, ctx: &egui::Context) {
+        let (Some(pb), Some(info), Some(pre)) = (&mut self.playback, &self.video, &self.prerender)
+        else {
+            return;
+        };
+        let t = pb.start_time + pb.started.elapsed().as_secs_f64();
+        if t >= info.duration {
+            self.time = info.duration;
+            self.stop_playback();
+            self.request_frame(self.time, ctx);
+            return;
+        }
+        let index = ((t * info.fps) as usize).min(pre.total.saturating_sub(1) as usize);
+        match pre.grid(index) {
+            Some(grid) => {
+                self.time = t;
+                if pb.shown_index != Some(index) {
+                    pb.shown_index = Some(index);
+                    let s = pre.settings.clone();
+                    let t0 = Instant::now();
+                    let img = ascii::grid_to_image(&grid, &s, &self.atlas);
+                    self.convert_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    self.upload(ctx, grid, img);
+                }
+            }
+            None => {
+                // Not rendered yet: hold the clock until it is.
+                pb.started = Instant::now();
+                pb.start_time = self.time;
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn stop_playback(&mut self) {
+        self.playback = None;
+        self.player = None;
+    }
+
     fn toggle_play(&mut self, ctx: &egui::Context) {
-        if self.player.is_some() {
-            self.player = None;
+        if self.is_playing() {
+            self.stop_playback();
+            self.request_frame(self.time, ctx);
             return;
         }
         let Some(info) = &self.video else { return };
         if info.is_still() {
             return;
         }
-        let start = if self.time >= info.duration - 0.1 {
-            0.0
+        if self.time >= info.duration - 0.1 {
+            self.time = 0.0;
+        }
+        if self.prerender.is_some() {
+            self.playback = Some(CachedPlayback {
+                started: Instant::now(),
+                start_time: self.time,
+                shown_index: None,
+            });
         } else {
-            self.time
-        };
-        match Player::start(info, start, ctx.clone()) {
-            Ok(p) => self.player = Some(p),
-            Err(e) => self.message = Some((format!("{e:#}"), true)),
+            match Player::start(info, self.time, ctx.clone()) {
+                Ok(p) => self.player = Some(p),
+                Err(e) => self.message = Some((format!("{e:#}"), true)),
+            }
         }
     }
 
-    fn output_dims(&self) -> Option<(usize, usize, usize)> {
-        let info = self.video.as_ref()?;
-        let (w, h) = info.decode_size();
-        let rows = ascii::grid_rows(self.settings.columns, w, h, &self.atlas);
-        let (ow, oh) = ascii::output_size(self.settings.columns, rows, &self.atlas);
-        Some((rows, ow, oh))
+    fn seek(&mut self, t: f64, ctx: &egui::Context) {
+        let Some(info) = &self.video else { return };
+        let t = t.clamp(0.0, info.duration);
+        self.time = t;
+        if let Some(pb) = &mut self.playback {
+            pb.started = Instant::now();
+            pb.start_time = t;
+            pb.shown_index = None;
+            return;
+        }
+        if self.player.is_some() {
+            self.player = None;
+            self.toggle_play(ctx);
+            return;
+        }
+        // Paused: show the cached frame instantly if we have it, then refine live.
+        if let Some(pre) = &self.prerender {
+            let index = (t * info.fps) as usize;
+            if let Some(grid) = pre.grid(index) {
+                let s = pre.settings.clone();
+                let img = ascii::grid_to_image(&grid, &s, &self.atlas);
+                self.upload(ctx, grid, img);
+            }
+        }
+        self.request_frame(t, ctx);
     }
 
-    fn start_export(&mut self, ctx: &egui::Context) {
+    fn output_dims(&self) -> Option<(usize, usize, usize, usize)> {
+        let info = self.video.as_ref()?;
+        let (w, h) = info.decode_size();
+        let (cols, rows) = ascii::grid_dims(&self.effective_settings(), w, h, &self.atlas);
+        let (ow, oh) = ascii::output_size(cols, rows, &self.atlas);
+        Some((cols, rows, ow, oh))
+    }
+
+    fn export(&mut self, ctx: &egui::Context) {
+        if self.is_still() {
+            self.export_image(true);
+        } else {
+            self.export_video(ctx);
+        }
+    }
+
+    fn export_video(&mut self, ctx: &egui::Context) {
         let Some(info) = self.video.clone() else {
             return;
         };
@@ -336,23 +493,20 @@ impl AsciiApp {
             return;
         };
         if out == info.path {
-            self.message = Some(("Refusing to overwrite the source video.".into(), true));
+            self.message = Some(("Refusing to overwrite the source file.".into(), true));
             return;
         }
-        self.player = None;
-        let (start, end) = if info.is_still() {
-            (0.0, 1.0 / info.fps)
-        } else {
-            self.range
-        };
+        self.stop_playback();
+        // Give the export all the CPU; the cache is rebuilt afterwards.
+        self.prerender = None;
         self.export = Some(ExportJob::start(
             ExportRequest {
+                settings: self.effective_settings(),
                 info,
-                settings: self.settings.clone(),
                 atlas: self.atlas.clone(),
                 opts: self.encode.clone(),
-                start,
-                end,
+                start: self.range.0,
+                end: self.range.1,
                 out,
             },
             ctx.clone(),
@@ -360,15 +514,36 @@ impl AsciiApp {
         self.message = None;
     }
 
-    fn save_png(&mut self) {
+    /// Saves the current rendered frame as a PNG.
+    fn export_image(&mut self, whole_image: bool) {
         let Some(img) = &self.last_image else { return };
+        let stem = self
+            .video
+            .as_ref()
+            .and_then(|v| v.path.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "frame".into());
+        let name = if whole_image {
+            format!("{stem}_ascii.png")
+        } else {
+            format!("{stem}_frame_ascii.png")
+        };
         let Some(out) = rfd::FileDialog::new()
+            .set_title(if whole_image {
+                "Export image"
+            } else {
+                "Save frame"
+            })
             .add_filter("PNG image", &["png"])
-            .set_file_name("frame_ascii.png")
+            .set_file_name(name)
             .save_file()
         else {
             return;
         };
+        if self.video.as_ref().is_some_and(|v| v.path == out) {
+            self.message = Some(("Refusing to overwrite the source file.".into(), true));
+            return;
+        }
         let res = image::save_buffer(
             &out,
             &img.data,
@@ -382,24 +557,40 @@ impl AsciiApp {
         });
     }
 
+    fn pick_file(&mut self, ctx: &egui::Context) {
+        if let Some(p) = rfd::FileDialog::new()
+            .add_filter("Video or image", MEDIA_EXTS)
+            .add_filter("All files", &["*"])
+            .pick_file()
+        {
+            self.open(&p, ctx);
+        }
+    }
+
     // -- UI -----------------------------------------------------------------
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
-            if ui.button("📂 Open video…").clicked()
-                && let Some(p) = rfd::FileDialog::new()
-                    .add_filter("Video / image", VIDEO_EXTS)
-                    .add_filter("All files", &["*"])
-                    .pick_file()
-                {
-                    self.open(&p, &ctx);
-                }
+            let open = ui.add_enabled(
+                self.export.is_none(),
+                IconButton::new(Icon::Open).text("Open file…"),
+            );
+            if open.clicked() {
+                self.pick_file(&ctx);
+            }
             ui.separator();
             if let Some(info) = &self.video {
                 ui.label(RichText::new(info.file_name()).strong());
-                ui.label(
-                    RichText::new(format!(
+                let details = if info.is_still() {
+                    format!(
+                        "{}×{} · {}",
+                        info.width,
+                        info.height,
+                        info.codec.to_uppercase()
+                    )
+                } else {
+                    format!(
                         "{}×{} · {:.2} fps · {} · {}{}",
                         info.width,
                         info.height,
@@ -407,50 +598,51 @@ impl AsciiApp {
                         fmt_time(info.duration),
                         info.codec,
                         if info.has_audio { " · audio" } else { "" }
-                    ))
-                    .weak(),
-                );
+                    )
+                };
+                ui.label(RichText::new(details).weak());
             } else {
-                ui.label(
-                    RichText::new("No video loaded. Open one or drop a file on the window.").weak(),
-                );
+                ui.label(RichText::new("Open a video or image, or drop one on the window.").weak());
             }
         });
     }
 
     fn settings_panel(&mut self, ui: &mut egui::Ui) {
         let before = self.settings.clone();
-        let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(4.0);
-            egui::CollapsingHeader::new(RichText::new("Grid").strong())
-                .default_open(true)
-                .show(ui, |ui| self.grid_section(ui));
-            egui::CollapsingHeader::new(RichText::new("Characters").strong())
-                .default_open(true)
-                .show(ui, |ui| self.chars_section(ui));
-            egui::CollapsingHeader::new(RichText::new("Colour").strong())
-                .default_open(true)
-                .show(ui, |ui| self.color_section(ui));
-            egui::CollapsingHeader::new(RichText::new("Image adjustments").strong())
-                .default_open(false)
-                .show(ui, |ui| self.adjust_section(ui));
-            egui::CollapsingHeader::new(RichText::new("Export").strong())
-                .default_open(true)
-                .show(ui, |ui| self.export_section(ui, &ctx));
-            ui.add_space(8.0);
+            section(ui, "Grid");
+            self.grid_section(ui);
+            section(ui, "Characters");
+            self.chars_section(ui);
+            section(ui, "Colour");
+            self.color_section(ui);
+            section(ui, "Image adjustments");
+            self.adjust_section(ui);
+            if self.is_video() {
+                section(ui, "Video export");
+                self.export_section(ui);
+            }
+            ui.add_space(14.0);
             if ui.button("Reset all settings").clicked() {
                 self.settings = Settings::default();
                 self.encode = EncodeOptions::default();
             }
+            ui.add_space(8.0);
         });
         if self.settings != before {
             self.dirty = true;
+            self.last_settings_change = Instant::now();
+            if self.playback.is_some() {
+                // The cache is about to be rebuilt; pause on the current frame.
+                self.playback = None;
+            }
             self.rebuild_atlas();
         }
     }
 
     fn grid_section(&mut self, ui: &mut egui::Ui) {
+        let is_video = self.is_video();
         let s = &mut self.settings;
         ui.add(
             egui::Slider::new(&mut s.columns, 20..=600)
@@ -462,49 +654,29 @@ impl AsciiApp {
                 .step_by(0.5)
                 .text("font size (px)"),
         );
-        ui.horizontal(|ui| {
-            let name = s
-                .font_path
-                .as_ref()
-                .and_then(|p| Path::new(p).file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Hack (built-in)".into());
-            ui.label(format!("Font: {name}"));
-            if ui.small_button("Change…").clicked()
-                && let Some(p) = rfd::FileDialog::new()
-                    .add_filter("Font", &["ttf", "otf", "ttc"])
-                    .set_directory("C:\\Windows\\Fonts")
-                    .pick_file()
-                {
-                    s.font_path = Some(p.to_string_lossy().into_owned());
-                }
-            if s.font_path.is_some() && ui.small_button("Reset").clicked() {
-                s.font_path = None;
+        if is_video {
+            egui::ComboBox::from_label("aspect ratio")
+                .selected_text(s.aspect.label())
+                .show_ui(ui, |ui| {
+                    for a in Aspect::ALL {
+                        ui.selectable_value(&mut s.aspect, a, a.label());
+                    }
+                });
+            if s.aspect != Aspect::Source {
+                ui.label(
+                    RichText::new("The source is centre-cropped to this ratio.")
+                        .weak()
+                        .small(),
+                );
             }
-        });
-        if let Some(e) = &self.font_error {
-            ui.colored_label(Color32::LIGHT_RED, e);
         }
-        ui.label(
-            RichText::new(format!(
-                "Cell: {}×{} px",
-                self.atlas.cell_w, self.atlas.cell_h
-            ))
-            .weak(),
-        );
-        if let Some((rows, w, h)) = self.output_dims() {
-            ui.label(
-                RichText::new(format!(
-                    "Grid: {}×{} chars → output {w}×{h}",
-                    self.settings.columns, rows
-                ))
-                .weak(),
-            );
-            if w > self.encode.codec.max_width() || h > self.encode.codec.max_width() {
+        if let Some((cols, rows, w, h)) = self.output_dims() {
+            ui.label(RichText::new(format!("{cols}×{rows} characters → {w}×{h} px")).weak());
+            if is_video && w.max(h) > self.encode.codec.max_width() {
                 ui.colored_label(
                     Color32::YELLOW,
                     format!(
-                        "⚠ Too large for {} — lower columns or font size.",
+                        "Too large for {}: lower columns or font size.",
                         self.encode.codec.label()
                     ),
                 );
@@ -522,16 +694,10 @@ impl AsciiApp {
                 }
             });
         let hint = match s.render_mode {
-            RenderMode::Shape => "Chooses characters whose shape follows edges (/ \\ | _ etc).",
-            RenderMode::Brightness => "Classic ASCII art: density by brightness only.",
-            RenderMode::HalfBlock => {
-                "▀ blocks with separate top/bottom colours: 2 pixels per cell."
-            }
+            RenderMode::Shape => "Edges are traced with matching characters (/ \\ | _ -).",
+            RenderMode::Brightness => "Classic ASCII art: character density follows brightness.",
         };
         ui.label(RichText::new(hint).weak().small());
-        if s.render_mode == RenderMode::HalfBlock {
-            return;
-        }
         if s.render_mode == RenderMode::Shape {
             ui.add(egui::Slider::new(&mut s.detail, 0.0..=1.0).text("shape detail"));
         }
@@ -553,11 +719,6 @@ impl AsciiApp {
                     .small(),
             );
         }
-        ui.label(
-            RichText::new(format!("{} usable glyphs", self.atlas.glyphs.len()))
-                .weak()
-                .small(),
-        );
     }
 
     fn color_section(&mut self, ui: &mut egui::Ui) {
@@ -571,28 +732,28 @@ impl AsciiApp {
             });
         if s.color_mode == ColorMode::Mono {
             ui.horizontal(|ui| {
-                ui.color_edit_button_srgb(&mut s.mono_color);
+                widgets::color_button(ui, &mut s.mono_color);
                 ui.label("character colour");
             });
         }
-        if s.render_mode != RenderMode::HalfBlock {
-            ui.add(egui::Slider::new(&mut s.vividness, 0.0..=1.0).text("vividness"))
-                .on_hover_text("Pushes character colours towards full brightness so thin strokes still show their hue.");
-            ui.horizontal(|ui| {
-                ui.label("background:");
-                ui.selectable_value(&mut s.bg_mode, BgMode::Solid, "Solid");
-                ui.selectable_value(&mut s.bg_mode, BgMode::Tinted, "Tinted by image");
-            });
-            match s.bg_mode {
-                BgMode::Solid => {
-                    ui.horizontal(|ui| {
-                        ui.color_edit_button_srgb(&mut s.bg_color);
-                        ui.label("background colour");
-                    });
-                }
-                BgMode::Tinted => {
-                    ui.add(egui::Slider::new(&mut s.bg_tint, 0.0..=1.0).text("tint strength"));
-                }
+        ui.add(egui::Slider::new(&mut s.vividness, 0.0..=1.0).text("vividness"))
+            .on_hover_text(
+                "Pushes character colours towards full brightness so thin strokes still show their hue.",
+            );
+        ui.horizontal(|ui| {
+            ui.label("background:");
+            ui.selectable_value(&mut s.bg_mode, BgMode::Solid, "Solid");
+            ui.selectable_value(&mut s.bg_mode, BgMode::Tinted, "Tinted by image");
+        });
+        match s.bg_mode {
+            BgMode::Solid => {
+                ui.horizontal(|ui| {
+                    widgets::color_button(ui, &mut s.bg_color);
+                    ui.label("background colour");
+                });
+            }
+            BgMode::Tinted => {
+                ui.add(egui::Slider::new(&mut s.bg_tint, 0.0..=1.0).text("tint strength"));
             }
         }
     }
@@ -611,7 +772,7 @@ impl AsciiApp {
         }
     }
 
-    fn export_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn export_section(&mut self, ui: &mut egui::Ui) {
         let nvenc = *self.nvenc.lock().unwrap();
         let e = &mut self.encode;
         egui::ComboBox::from_label("encoder")
@@ -639,7 +800,9 @@ impl AsciiApp {
         };
         ui.add(egui::Slider::new(&mut e.quality, 0..=40).text(label));
         ui.checkbox(&mut e.chroma444, "4:4:4 colour (sharper colour text)")
-            .on_hover_text("Keeps full colour resolution. Coloured text looks much crisper, but some players (browsers, phones) can't play it.");
+            .on_hover_text(
+                "Keeps full colour resolution. Coloured text looks much crisper, but some players (browsers, phones) can't play it.",
+            );
         ui.checkbox(&mut e.audio, "include audio");
         ui.horizontal(|ui| {
             ui.checkbox(&mut e.custom_fps, "custom fps");
@@ -654,71 +817,36 @@ impl AsciiApp {
         let Some(info) = self.video.clone() else {
             return;
         };
-        if !info.is_still() {
-            ui.horizontal(|ui| {
-                ui.label("range:");
-                let d = info.duration;
-                ui.add(
-                    egui::DragValue::new(&mut self.range.0)
-                        .range(0.0..=d)
-                        .speed(0.1)
-                        .suffix(" s"),
-                );
-                ui.label("to");
-                ui.add(
-                    egui::DragValue::new(&mut self.range.1)
-                        .range(0.0..=d)
-                        .speed(0.1)
-                        .suffix(" s"),
-                );
-                if ui.small_button("all").clicked() {
-                    self.range = (0.0, d);
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui.small_button("Set start here").clicked() {
-                    self.range.0 = self.time;
-                }
-                if ui.small_button("Set end here").clicked() {
-                    self.range.1 = self.time;
-                }
-            });
-            if self.range.1 <= self.range.0 {
-                self.range.1 = info.duration.max(self.range.0 + 0.1);
-            }
-        }
-
-        ui.add_space(6.0);
-        if let Some(job) = &self.export {
-            let p = &job.progress;
-            let done = p.done.load(Ordering::Relaxed);
-            let total = p.total.load(Ordering::Relaxed);
-            let speed = p.speed();
-            let eta = if speed > 0.0 {
-                (total.saturating_sub(done)) as f64 / speed
-            } else {
-                0.0
-            };
-            ui.add(egui::ProgressBar::new(p.fraction()).show_percentage());
-            ui.label(format!(
-                "{done}/{total} frames · {speed:.1} fps · ETA {}",
-                fmt_time(eta)
-            ));
-            if ui.button("Cancel export").clicked() {
-                job.cancel();
-            }
-        } else {
-            let too_big = self
-                .output_dims()
-                .is_some_and(|(_, w, h)| w.max(h) > self.encode.codec.max_width());
-            let btn = ui.add_enabled(
-                self.ffmpeg_ok && !too_big,
-                egui::Button::new(RichText::new("🎬 Export video…").strong())
-                    .min_size(Vec2::new(160.0, 28.0)),
+        ui.horizontal(|ui| {
+            ui.label("range:");
+            let d = info.duration;
+            ui.add(
+                egui::DragValue::new(&mut self.range.0)
+                    .range(0.0..=d)
+                    .speed(0.1)
+                    .suffix(" s"),
             );
-            if btn.clicked() {
-                self.start_export(ctx);
+            ui.label("to");
+            ui.add(
+                egui::DragValue::new(&mut self.range.1)
+                    .range(0.0..=d)
+                    .speed(0.1)
+                    .suffix(" s"),
+            );
+            if ui.small_button("all").clicked() {
+                self.range = (0.0, d);
             }
+        });
+        ui.horizontal(|ui| {
+            if ui.small_button("Set start here").clicked() {
+                self.range.0 = self.time;
+            }
+            if ui.small_button("Set end here").clicked() {
+                self.range.1 = self.time;
+            }
+        });
+        if self.range.1 <= self.range.0 {
+            self.range.1 = info.duration.max(self.range.0 + 0.1);
         }
     }
 
@@ -728,62 +856,134 @@ impl AsciiApp {
             return;
         };
         ui.horizontal(|ui| {
-            let playing = self.player.is_some();
-            let enabled = !info.is_still() && self.export.is_none();
-            if ui
-                .add_enabled(
-                    enabled,
-                    egui::Button::new(if playing { "⏸ Pause" } else { "▶ Play" })
-                        .min_size(Vec2::new(72.0, 0.0)),
-                )
-                .clicked()
-            {
-                self.toggle_play(&ctx);
-            }
-            ui.label(format!(
-                "{} / {}",
-                fmt_time(self.time),
-                fmt_time(info.duration)
-            ));
-            let mut t = self.time;
-            ui.style_mut().spacing.slider_width = (ui.available_width() - 20.0).max(100.0);
-            let r = ui.add_enabled(
-                !info.is_still(),
-                egui::Slider::new(&mut t, 0.0..=info.duration.max(0.01)).show_value(false),
+            let enabled = self.export.is_none();
+            ui.add_enabled_ui(enabled, |ui| {
+                if self.is_playing() {
+                    if ui
+                        .add(IconButton::new(Icon::SkipBack))
+                        .on_hover_text("Back 5 s")
+                        .clicked()
+                    {
+                        self.seek(self.time - SKIP_SECONDS, &ctx);
+                    }
+                    if ui
+                        .add(IconButton::new(Icon::Pause))
+                        .on_hover_text("Pause (Space)")
+                        .clicked()
+                    {
+                        self.toggle_play(&ctx);
+                    }
+                    if ui
+                        .add(IconButton::new(Icon::SkipForward))
+                        .on_hover_text("Forward 5 s")
+                        .clicked()
+                    {
+                        self.seek(self.time + SKIP_SECONDS, &ctx);
+                    }
+                } else if ui
+                    .add(IconButton::new(Icon::Play))
+                    .on_hover_text("Play (Space)")
+                    .clicked()
+                {
+                    self.toggle_play(&ctx);
+                }
+            });
+            ui.label(
+                RichText::new(format!(
+                    "{} / {}",
+                    fmt_time(self.time),
+                    fmt_time(info.duration)
+                ))
+                .monospace(),
             );
+            let mut t = self.time;
+            ui.style_mut().spacing.slider_width = (ui.available_width() - 12.0).max(100.0);
+            let r =
+                ui.add(egui::Slider::new(&mut t, 0.0..=info.duration.max(0.01)).show_value(false));
             if r.changed() {
-                self.player = None;
-                self.time = t;
-                self.request_frame(t, &ctx);
+                self.seek(t, &ctx);
             }
         });
     }
 
     fn preview(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.fit, true, "Fit");
             ui.selectable_value(&mut self.fit, false, "100%");
             if ui
                 .checkbox(&mut self.show_original, "show original")
                 .changed()
-                && let Some(f) = self.source.clone() {
-                    self.set_source(f, ui.ctx());
-                }
-            ui.separator();
-            let has = self.last_image.is_some();
-            if ui
-                .add_enabled(has, egui::Button::new("💾 Save frame PNG"))
-                .clicked()
+                && let Some(f) = self.source.clone()
             {
-                self.save_png();
+                self.set_source(f, ui.ctx());
+            }
+            ui.separator();
+
+            let has = self.last_image.is_some();
+            if let Some(job) = &self.export {
+                let p = &job.progress;
+                let done = p.done.load(Ordering::Relaxed);
+                let total = p.total.load(Ordering::Relaxed);
+                let speed = p.speed();
+                let eta = if speed > 0.0 {
+                    total.saturating_sub(done) as f64 / speed
+                } else {
+                    0.0
+                };
+                ui.add(
+                    egui::ProgressBar::new(p.fraction())
+                        .desired_width(180.0)
+                        .fill(ACCENT.gamma_multiply(0.8))
+                        .show_percentage(),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{done}/{total} · {speed:.0} fps · {}",
+                        fmt_time(eta)
+                    ))
+                    .weak(),
+                );
+                if ui
+                    .add(IconButton::new(Icon::Close).text("Cancel"))
+                    .clicked()
+                {
+                    job.cancel();
+                }
+            } else {
+                let still = self.is_still();
+                let too_big = !still
+                    && self
+                        .output_dims()
+                        .is_some_and(|(_, _, w, h)| w.max(h) > self.encode.codec.max_width());
+                let label = if still {
+                    "Export image"
+                } else {
+                    "Export video"
+                };
+                let btn = ui.add_enabled(
+                    has && self.ffmpeg_ok && !too_big,
+                    IconButton::new(Icon::Export).text(label).accent(),
+                );
+                if btn.clicked() {
+                    self.export(&ctx);
+                }
+                if !still
+                    && ui
+                        .add_enabled(has, IconButton::new(Icon::Image).text("Save frame PNG"))
+                        .clicked()
+                {
+                    self.export_image(false);
+                }
             }
             if ui
-                .add_enabled(has, egui::Button::new("📋 Copy as text"))
+                .add_enabled(has, IconButton::new(Icon::Copy).text("Copy as text"))
                 .clicked()
-                && let Some(g) = &self.last_grid {
-                    ui.ctx().copy_text(ascii::to_text(g, &self.atlas));
-                    self.message = Some(("Copied frame as plain text.".into(), false));
-                }
+                && let Some(g) = &self.last_grid
+            {
+                ui.ctx().copy_text(ascii::to_text(g, &self.atlas));
+                self.message = Some(("Copied frame as plain text.".into(), false));
+            }
             if let Some(img) = &self.last_image {
                 ui.label(
                     RichText::new(format!(
@@ -796,66 +996,123 @@ impl AsciiApp {
         });
         ui.separator();
 
+        let area = ui.available_rect_before_wrap();
         let tex = if self.show_original {
             self.original_tex.as_ref()
         } else {
             self.texture.as_ref()
         };
-        let Some(tex) = tex else {
-            ui.centered_and_justified(|ui| {
-                if self.video.is_some() {
-                    ui.spinner();
+        match tex {
+            None => {
+                ui.centered_and_justified(|ui| {
+                    if self.video.is_some() {
+                        ui.spinner();
+                    } else {
+                        ui.label(
+                            RichText::new("Drop a video or image here")
+                                .size(22.0)
+                                .weak(),
+                        );
+                    }
+                });
+            }
+            Some(tex) => {
+                let full = match (&self.last_image, self.show_original) {
+                    (Some(img), false) => Vec2::new(img.width as f32, img.height as f32),
+                    _ => tex.resolution_vec2(),
+                };
+                let ppp = ui.ctx().pixels_per_point();
+                if self.fit {
+                    let avail = ui.available_size();
+                    let k = (avail.x / full.x).min(avail.y / full.y).min(1.0 / ppp);
+                    ui.centered_and_justified(|ui| {
+                        ui.add(egui::Image::from_texture((tex.id(), full * k)));
+                    });
                 } else {
-                    ui.label(RichText::new("Drop a video here").size(22.0).weak());
+                    egui::ScrollArea::both().show(ui, |ui| {
+                        ui.add(egui::Image::from_texture((tex.id(), full / ppp)));
+                    });
                 }
-            });
-            return;
-        };
-        let full = match (&self.last_image, self.show_original) {
-            (Some(img), false) => Vec2::new(img.width as f32, img.height as f32),
-            _ => tex.resolution_vec2(),
-        };
-        let ppp = ui.ctx().pixels_per_point();
-        if self.fit {
-            let avail = ui.available_size();
-            let k = (avail.x / full.x).min(avail.y / full.y).min(1.0 / ppp);
-            ui.centered_and_justified(|ui| {
-                ui.add(egui::Image::from_texture((tex.id(), full * k)));
-            });
-        } else {
-            egui::ScrollArea::both().show(ui, |ui| {
-                ui.add(egui::Image::from_texture((tex.id(), full / ppp)));
-            });
+            }
+        }
+
+        // Pre-render progress over the preview.
+        if let Some(pre) = &self.prerender
+            && !pre.is_finished()
+        {
+            let done = pre.done();
+            let total = pre.total.max(1) as usize;
+            widgets::progress_overlay(
+                ui,
+                area,
+                &format!("Rendering {done} / {total} frames"),
+                done as f32 / total as f32,
+            );
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        } else if self.is_video()
+            && self.prerender.is_none()
+            && !self.prerender_too_big
+            && self.export.is_none()
+        {
+            widgets::progress_overlay(ui, area, "Preparing render…", 0.0);
         }
     }
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(10.0);
+    ui.label(
+        RichText::new(title)
+            .strong()
+            .size(13.5)
+            .color(Color32::WHITE),
+    );
+    ui.add_space(3.0);
 }
 
 impl eframe::App for AsciiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
+        widgets::resize_edges(&ctx);
+
         // Drag & drop.
         let dropped = ctx.input(|i| {
             i.raw
-                .dropped_files.first()
+                .dropped_files
+                .first()
                 .map(|f| f.path().to_path_buf())
                 .filter(|p| !p.as_os_str().is_empty())
         });
         if let Some(p) = dropped
-            && self.export.is_none() {
-                self.open(&p, &ctx);
-            }
-        if ctx.input(|i| i.key_pressed(egui::Key::Space)) && ctx.memory(|m| m.focused().is_none()) {
+            && self.export.is_none()
+        {
+            self.open(&p, &ctx);
+        }
+        if self.is_video()
+            && ctx.input(|i| i.key_pressed(egui::Key::Space))
+            && ctx.memory(|m| m.focused().is_none())
+        {
             self.toggle_play(&ctx);
         }
 
         self.poll(&ctx);
+        self.update_prerender(&ctx);
+        self.step_playback(&ctx);
         self.refresh_preview(&ctx);
 
-        egui::Panel::top("top").show(ui, |ui| {
+        let bar_frame = egui::Frame::new()
+            .fill(Color32::BLACK)
+            .inner_margin(egui::Margin::ZERO);
+        egui::Panel::top("title_bar")
+            .exact_size(widgets::TITLE_BAR_HEIGHT)
+            .frame(bar_frame)
+            .show_separator_line(false)
+            .show(ui, widgets::title_bar);
+        egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(4.0);
             self.top_bar(ui);
-            ui.add_space(2.0);
+            ui.add_space(4.0);
         });
         egui::Panel::bottom("status").show(ui, |ui| {
             if !self.ffmpeg_ok {
@@ -864,10 +1121,20 @@ impl eframe::App for AsciiApp {
                     "FFmpeg was not found on PATH. Install it (e.g. `winget install ffmpeg`) and restart.",
                 );
             }
+            if self.prerender_too_big && self.is_video() {
+                ui.label(
+                    RichText::new(
+                        "This video is too long to pre-render at these settings; playback streams instead.",
+                    )
+                    .weak(),
+                );
+            }
             if let Some((m, err)) = self.message.clone() {
-                let err = &err;
                 ui.horizontal(|ui| {
-                    ui.colored_label(if *err { Color32::LIGHT_RED } else { Color32::LIGHT_GREEN }, m);
+                    ui.colored_label(
+                        if err { Color32::LIGHT_RED } else { ACCENT },
+                        m,
+                    );
                     if ui.small_button("✕").clicked() {
                         self.message = None;
                     }
@@ -875,17 +1142,35 @@ impl eframe::App for AsciiApp {
             }
             ui.add_space(2.0);
         });
-        egui::Panel::bottom("timeline").show(ui, |ui| {
-            ui.add_space(4.0);
-            self.timeline(ui);
-            ui.add_space(4.0);
-        });
+        if self.is_video() {
+            egui::Panel::bottom("timeline").show(ui, |ui| {
+                ui.add_space(5.0);
+                self.timeline(ui);
+                ui.add_space(5.0);
+            });
+        }
         egui::Panel::left("settings")
             .resizable(true)
             .default_size(330.0)
-            .min_size(260.0)
+            .min_size(270.0)
             .show(ui, |ui| self.settings_panel(ui));
         egui::CentralPanel::default().show(ui, |ui| self.preview(ui));
+
+        // Thin window border (the native one is gone).
+        if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            let r = ctx.content_rect();
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("border"),
+            ))
+            .rect_stroke(
+                r,
+                0.0,
+                egui::Stroke::new(1.0, Color32::from_rgb(40, 40, 40)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        widgets::drop_overlay(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -915,13 +1200,13 @@ fn downscale_to_fit(img: &RgbFrame, max: usize) -> std::borrow::Cow<'_, RgbFrame
                 let row = (y * k + dy) * img.width;
                 for dx in 0..k {
                     let i = (row + x * k + dx) * 3;
-                    for c in 0..3 {
-                        acc[c] += img.data[i + c] as u32;
+                    for (c, a) in acc.iter_mut().enumerate() {
+                        *a += img.data[i + c] as u32;
                     }
                 }
             }
-            for c in 0..3 {
-                data[(y * w + x) * 3 + c] = (acc[c] / (k * k) as u32) as u8;
+            for (c, a) in acc.iter().enumerate() {
+                data[(y * w + x) * 3 + c] = (a / (k * k) as u32) as u8;
             }
         }
     }

@@ -1,9 +1,9 @@
-# ASCII Video
+# Ascii2Video
 
-A fast desktop app that turns videos into **high-detail, full-colour ASCII art** videos. Written in Rust.
+A fast desktop app that turns videos and images into **high-detail, full-colour ASCII art**. Written in Rust.
 
 - **Shape matching:** characters are chosen by brightness *and* by how well their shape follows the edges in each cell (`/ \ | _ -` along lines), not just by a brightness ramp.
-- **Live preview:** scrub and play with instant feedback while you tweak settings.
+- **Pre-rendered playback:** every frame is converted once when a video opens (with a progress bar), so playback is smooth. Changing a setting re-renders automatically.
 - **Fast export:** a decode → convert → encode pipeline runs on every CPU core. The conversion itself takes a few ms per 1080p frame, and NVENC encoding is supported on NVIDIA GPUs.
 - **Audio kept:** the original soundtrack is copied into the export.
 
@@ -13,14 +13,15 @@ A fast desktop app that turns videos into **high-detail, full-colour ASCII art**
 
 | | |
 |---|---|
-| Render modes | Shape matching (high detail), brightness ramp, half-block pixels (`▀`, 2 colour pixels per cell) |
+| Render modes | Shape matching (edges traced with `/ \ \| _ -`), brightness ramp |
 | Character sets | All printable ASCII, 70-char detailed ramp, 10-char ramp, Unicode blocks/quadrants, binary, custom |
 | Colour | Full colour (with vividness control), grayscale, single colour (e.g. matrix green) |
 | Background | Solid colour, or tinted by the image |
 | Adjustments | Brightness, contrast, gamma, saturation, invert |
-| Font | Built-in Hack, or any `.ttf`/`.otf` (e.g. from `C:\Windows\Fonts`) |
+| Aspect ratio | Source, 16:9, 9:16, 1:1, 4:3, 21:9 (centre crop, videos) |
 | Export | H.264 / H.265 on CPU (x264/x265) or NVIDIA NVENC, quality control, optional 4:4:4 chroma, custom fps, time range |
-| Extras | Save frame as PNG, copy frame as plain text, drag & drop, settings remembered between runs |
+| Extras | Export image (PNG) for stills, save frame as PNG, copy frame as plain text, drag & drop, settings remembered between runs |
+| Look | Borderless window with its own title bar, OLED-black theme, compact hex colour picker |
 
 ## Requirements
 
@@ -36,24 +37,26 @@ A fast desktop app that turns videos into **high-detail, full-colour ASCII art**
 cargo run --release
 ```
 
-Or open a file directly: `ascii-video.exe path\to\video.mp4`.
+Or open a file directly: `ascii2video.exe path\to\video.mp4`.
 
 ### Headless mode
 
 Renders with the default settings, without opening a window:
 
 ```powershell
-ascii-video.exe --headless input.mp4 frame.png 12.5        # one frame at 12.5 s
-ascii-video.exe --headless input.mp4 output.mp4             # whole video (x264)
-ascii-video.exe --headless input.mp4 output.mp4 h264_nvenc 444
+ascii2video.exe --headless input.mp4 frame.png 12.5 brightness   # one frame at 12.5 s
+ascii2video.exe --headless input.mp4 output.mp4                  # whole video (x264)
+ascii2video.exe --headless input.mp4 output.mp4 h264_nvenc 444 9:16
 ```
+
+Options can go in any order: a number (frame time), `shape` / `brightness`, an aspect ratio, an encoder name, `444`.
 
 ## Tips
 
 - **Columns** sets the detail and **font size** sets the pixel size of each character. Output resolution = columns × cell width, so 200 columns at 14 px gives roughly 1600×900.
 - Coloured text loses sharpness with normal `yuv420p` video because colour is stored at half resolution. Tick **4:4:4 colour** for crisp colours (browsers and phones may not play these files).
 - **Vividness** pushes each character's colour to full brightness, so thin strokes still show their hue. **Tinted background** fills the gaps with a dim version of the image for a richer look.
-- **Half-block pixels** mode gives the most faithful image. **Shape matching** with *All printable ASCII* gives the most "ASCII" look.
+- **Shape matching** traces outlines with line characters, while **Brightness ramp** fills everything by density. *Shape detail* controls how strongly edges win over brightness.
 - H.264 NVENC is limited to 4096 px wide. Use H.265 or CPU encoding for larger outputs.
 
 ## How it works

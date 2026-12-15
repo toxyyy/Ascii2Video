@@ -1,4 +1,4 @@
-//! Background work: video export and live preview playback.
+//! Background work: video export, pre-rendering and streaming playback.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,7 +10,7 @@ use anyhow::Result;
 use crossbeam_channel::bounded;
 use eframe::egui;
 
-use crate::ascii::{self, GlyphAtlas, RgbFrame, Settings};
+use crate::ascii::{self, CellGrid, GlyphAtlas, RgbFrame, Settings};
 use crate::video::{EncodeOptions, Encoder, FrameReader, VideoInfo};
 
 // ---------------------------------------------------------------------------
@@ -123,13 +123,8 @@ fn run_export(req: ExportRequest, p: &ExportProgress, ctx: &egui::Context) -> Re
         req.opts.custom_fps.then_some(fps),
         false,
     )?;
-    let rows = ascii::grid_rows(
-        req.settings.columns,
-        reader.width,
-        reader.height,
-        &req.atlas,
-    );
-    let (out_w, out_h) = ascii::output_size(req.settings.columns, rows, &req.atlas);
+    let (cols, rows) = ascii::grid_dims(&req.settings, reader.width, reader.height, &req.atlas);
+    let (out_w, out_h) = ascii::output_size(cols, rows, &req.atlas);
 
     let audio =
         (req.opts.audio && info.has_audio).then_some((info.path.as_path(), req.start, duration));
@@ -246,5 +241,125 @@ impl Drop for Player {
         if let Some(k) = self.kill.take() {
             let _ = k.lock().unwrap().kill();
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pre-rendering
+// ---------------------------------------------------------------------------
+
+/// Cached character grids are capped at this many bytes; above it the app falls
+/// back to streaming playback.
+pub const PRERENDER_LIMIT_BYTES: u64 = 1_500_000_000;
+
+/// Estimated memory the pre-render cache would need for `info` with `settings`.
+pub fn prerender_bytes(info: &VideoInfo, settings: &Settings, atlas: &GlyphAtlas) -> u64 {
+    let (w, h) = info.decode_size();
+    let (cols, rows) = ascii::grid_dims(settings, w, h, atlas);
+    (cols * rows * std::mem::size_of::<ascii::Cell>()) as u64 * info.frame_count
+}
+
+/// Converts every frame of a video ahead of time so playback only has to paint.
+pub struct Prerender {
+    /// The settings these grids were rendered with.
+    pub settings: Settings,
+    pub grids: Arc<Mutex<Vec<Arc<CellGrid>>>>,
+    pub total: u64,
+    pub finished: Arc<AtomicBool>,
+    pub error: Arc<Mutex<Option<String>>>,
+    cancel: Arc<AtomicBool>,
+    kill: Arc<Mutex<std::process::Child>>,
+}
+
+impl Prerender {
+    pub fn start(
+        info: &VideoInfo,
+        settings: Settings,
+        atlas: Arc<GlyphAtlas>,
+        ctx: egui::Context,
+    ) -> Result<Self> {
+        let mut reader = FrameReader::spawn(info, 0.0, None, None, false)?;
+        let kill = reader.killer();
+        let grids = Arc::new(Mutex::new(Vec::with_capacity(info.frame_count as usize)));
+        let finished = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let error = Arc::new(Mutex::new(None));
+
+        let (frame_tx, frame_rx) = bounded::<RgbFrame>(4);
+        let c = cancel.clone();
+        let decode_err = error.clone();
+        std::thread::spawn(move || {
+            loop {
+                if c.load(Ordering::Relaxed) {
+                    break;
+                }
+                match reader.next_frame() {
+                    Ok(Some(f)) => {
+                        if frame_tx.send(f).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        if !c.load(Ordering::Relaxed) {
+                            *decode_err.lock().unwrap() = Some(format!("{e:#}"));
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
+        let (g, f, c, s) = (
+            grids.clone(),
+            finished.clone(),
+            cancel.clone(),
+            settings.clone(),
+        );
+        std::thread::spawn(move || {
+            let mut last_repaint = Instant::now();
+            for frame in frame_rx {
+                if c.load(Ordering::Relaxed) {
+                    return;
+                }
+                let grid = Arc::new(ascii::convert(&frame, &s, &atlas));
+                g.lock().unwrap().push(grid);
+                if last_repaint.elapsed().as_millis() > 50 {
+                    last_repaint = Instant::now();
+                    ctx.request_repaint();
+                }
+            }
+            f.store(true, Ordering::Relaxed);
+            ctx.request_repaint();
+        });
+
+        Ok(Self {
+            settings,
+            grids,
+            total: info.frame_count,
+            finished,
+            error,
+            cancel,
+            kill,
+        })
+    }
+
+    pub fn done(&self) -> usize {
+        self.grids.lock().unwrap().len()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Relaxed)
+    }
+
+    pub fn grid(&self, index: usize) -> Option<Arc<CellGrid>> {
+        self.grids.lock().unwrap().get(index).cloned()
+    }
+}
+
+impl Drop for Prerender {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        let _ = self.kill.lock().unwrap().kill();
     }
 }
