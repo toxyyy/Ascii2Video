@@ -2,7 +2,7 @@
 
 #define AppName "Ascii2Video"
 #ifndef AppVersion
-  #define AppVersion "0.3.0"
+  #define AppVersion "0.3.1"
 #endif
 
 [Setup]
@@ -33,7 +33,6 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 
 [Files]
 Source: "..\target\release\ascii2video.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\models\u2netp.onnx"; DestDir: "{app}\models"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion isreadme
 
@@ -49,8 +48,9 @@ Filename: "{app}\ascii2video.exe"; Description: "Launch {#AppName}"; Flags: nowa
 ; In-app updates install silently with /update=1; reopen the app when they're done.
 Filename: "{app}\ascii2video.exe"; Flags: nowait runasoriginaluser; Check: IsAppUpdate
 
-[UninstallDelete]
-; Models downloaded from inside the app.
+[InstallDelete]
+; Background removal was removed in 0.3.1; clear out its models from older installs.
+Type: filesandordirs; Name: "{app}\models"
 Type: filesandordirs; Name: "{localappdata}\Ascii2Video\models"
 
 [Code]

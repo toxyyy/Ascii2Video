@@ -11,13 +11,7 @@ use crossbeam_channel::bounded;
 use eframe::egui;
 
 use crate::ascii::{self, CellGrid, CompressedGrid, GlyphAtlas, RgbFrame, Settings};
-use crate::matte::Matte;
 use crate::video::{EncodeOptions, Encoder, FrameReader, VideoInfo};
-
-/// Loads the background-removal model if the settings ask for it.
-fn matte_for(s: &Settings) -> Result<Option<Arc<Matte>>> {
-    s.remove_bg.then(|| Matte::shared(s.bg_model)).transpose()
-}
 
 /// Grid size and the frame size to decode at so every sample is one decoded pixel.
 fn grid_and_sample_size(
@@ -28,56 +22,6 @@ fn grid_and_sample_size(
     let (w, h) = info.decode_size();
     let (cols, rows) = ascii::grid_dims(s, w, h, atlas);
     ((cols, rows), (cols * ascii::SUB_W, rows * ascii::SUB_H))
-}
-
-/// Converts frames in batches: the matte model is single-threaded, so batches let
-/// several frames run through it at once.
-struct BatchConverter {
-    matte: Option<Arc<Matte>>,
-    batch: Vec<RgbFrame>,
-    cols: usize,
-    rows: usize,
-}
-
-impl BatchConverter {
-    fn new(s: &Settings, cols: usize, rows: usize) -> Result<Self> {
-        Ok(Self {
-            matte: matte_for(s)?,
-            batch: Vec::new(),
-            cols,
-            rows,
-        })
-    }
-
-    fn batch_len(&self) -> usize {
-        if self.matte.is_some() {
-            rayon::current_num_threads().max(1)
-        } else {
-            1
-        }
-    }
-
-    /// Adds a frame; returns converted grids once a batch is full (or when `flush`).
-    fn push(
-        &mut self,
-        frame: Option<RgbFrame>,
-        s: &Settings,
-        atlas: &GlyphAtlas,
-    ) -> Result<Vec<CellGrid>> {
-        let flush = frame.is_none();
-        self.batch.extend(frame);
-        if self.batch.is_empty() || (!flush && self.batch.len() < self.batch_len()) {
-            return Ok(Vec::new());
-        }
-        let mut frames = std::mem::take(&mut self.batch);
-        if let Some(m) = &self.matte {
-            m.apply_all(&mut frames)?;
-        }
-        Ok(frames
-            .iter()
-            .map(|f| ascii::convert_sized(f, self.cols, self.rows, s, atlas))
-            .collect())
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -260,19 +204,15 @@ fn run_export(req: ExportRequest, p: &ExportProgress, ctx: &egui::Context) -> Re
                 Some(sample),
             )?;
             reader_kill = Some(reader.killer());
-            let mut conv = BatchConverter::new(&req.settings, cols, rows)?;
             loop {
                 if p.cancel.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                let frame = reader.next_frame()?;
-                let end = frame.is_none();
-                for g in conv.push(frame, &req.settings, &req.atlas)? {
-                    if !send(g) {
-                        return Ok(());
-                    }
-                }
-                if end {
+                let Some(frame) = reader.next_frame()? else {
+                    return Ok(());
+                };
+                let grid = ascii::convert_sized(&frame, cols, rows, &req.settings, &req.atlas);
+                if !send(grid) {
                     return Ok(());
                 }
             }
@@ -396,7 +336,6 @@ impl Prerender {
         ctx: egui::Context,
     ) -> Result<Self> {
         let ((cols, rows), sample) = grid_and_sample_size(info, &settings, &atlas);
-        let mut conv = BatchConverter::new(&settings, cols, rows)?;
         let mut reader = FrameReader::spawn(info, 0.0, None, None, false, Some(sample))?;
         let kill = reader.killer();
         let grids = Arc::new(Mutex::new(Vec::with_capacity(info.frame_count as usize)));
@@ -430,35 +369,23 @@ impl Prerender {
             }
         });
 
-        let (g, b, f, c, e, s, a) = (
+        let (g, b, f, c, s, a) = (
             grids.clone(),
             bytes.clone(),
             finished.clone(),
             cancel.clone(),
-            error.clone(),
             settings.clone(),
             atlas.clone(),
         );
         std::thread::spawn(move || {
             let mut last_repaint = Instant::now();
-            let mut frames = frame_rx.iter().map(Some).chain(std::iter::once(None));
-            for frame in &mut frames {
+            for frame in frame_rx.iter() {
                 if c.load(Ordering::Relaxed) {
                     return;
                 }
-                match conv.push(frame, &s, &a) {
-                    Ok(done) => {
-                        for grid in done {
-                            let packed = grid.compress();
-                            b.fetch_add(packed.bytes(), Ordering::Relaxed);
-                            g.lock().unwrap().push(packed);
-                        }
-                    }
-                    Err(err) => {
-                        *e.lock().unwrap() = Some(format!("{err:#}"));
-                        break;
-                    }
-                }
+                let packed = ascii::convert_sized(&frame, cols, rows, &s, &a).compress();
+                b.fetch_add(packed.bytes(), Ordering::Relaxed);
+                g.lock().unwrap().push(packed);
                 if last_repaint.elapsed().as_millis() > 50 {
                     last_repaint = Instant::now();
                     ctx.request_repaint();
@@ -535,14 +462,8 @@ mod tests {
             return;
         };
         let info = crate::video::probe(std::path::Path::new(&path)).unwrap();
-        for remove_bg in [false, true] {
-            let settings = Settings {
-                remove_bg,
-                ..Settings::default()
-            };
-            if remove_bg && crate::matte::find_model(settings.bg_model).is_none() {
-                continue;
-            }
+        {
+            let settings = Settings::default();
             let atlas = Arc::new(
                 GlyphAtlas::new(
                     ascii::DEFAULT_FONT,
@@ -552,12 +473,11 @@ mod tests {
                 .unwrap(),
             );
             let p = Prerender::start(&info, settings, atlas, egui::Context::default()).unwrap();
-            let limit = if remove_bg { 120 } else { usize::MAX };
-            while !p.is_finished() && p.done() < limit {
+            while !p.is_finished() {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             eprintln!(
-                "remove_bg={remove_bg}: {} frames, {:.0} fps, cache {:.1} MB",
+                "{} frames, {:.0} fps, cache {:.1} MB",
                 p.done(),
                 p.speed(),
                 p.bytes() as f64 / 1e6

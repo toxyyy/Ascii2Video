@@ -183,7 +183,6 @@ pub enum Icon {
     StepBack,
     StepForward,
     Reset,
-    Download,
     Minimize,
     Maximize,
     Restore,
@@ -257,12 +256,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                 color,
                 Stroke::NONE,
             ));
-        }
-        Icon::Download => {
-            painter.line_segment([p(0.0, -0.8), p(0.0, 0.35)], st);
-            painter.line_segment([p(-0.4, -0.05), p(0.0, 0.35)], st);
-            painter.line_segment([p(0.4, -0.05), p(0.0, 0.35)], st);
-            painter.line_segment([p(-0.8, 0.75), p(0.8, 0.75)], st);
         }
         Icon::Open => {
             painter.add(Shape::closed_line(

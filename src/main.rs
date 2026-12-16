@@ -4,7 +4,6 @@ mod app;
 mod ascii;
 mod glass;
 mod jobs;
-mod matte;
 mod sound;
 mod updater;
 mod video;
@@ -83,8 +82,7 @@ fn glass_setup() -> egui_wgpu::WgpuSetupCreateNew {
 ///
 /// Options (any order): a number = frame time in seconds (PNG only), `shape` / `brightness`
 /// = render mode, `16:9` `9:16` `1:1` `4:3` `21:9` = aspect ratio, an encoder name
-/// (`libx264`, `h264_nvenc`, `libx265`, `hevc_nvenc`), `444` = 4:4:4 chroma,
-/// `removebg` / `removebg-hq` = remove the background with the fast / high-quality model.
+/// (`libx264`, `h264_nvenc`, `libx265`, `hevc_nvenc`), `444` = 4:4:4 chroma.
 fn headless(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -110,13 +108,6 @@ fn headless(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
             settings.render_mode = ascii::RenderMode::Shape;
         } else if a == "brightness" {
             settings.render_mode = ascii::RenderMode::Brightness;
-        } else if a == "removebg" || a == "removebg-hq" {
-            settings.remove_bg = true;
-            settings.bg_model = if a == "removebg" {
-                ascii::BgModel::Fast
-            } else {
-                ascii::BgModel::Quality
-            };
         } else if let Some(r) = ascii::Aspect::ALL.into_iter().find(|r| r.label() == a) {
             settings.aspect = r;
         } else if let Some(c) = video::VideoCodec::ALL
@@ -141,15 +132,8 @@ fn headless(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("png"));
     if is_png {
-        let mut frame = video::grab_frame(&info, time, None)?;
+        let frame = video::grab_frame(&info, time, None)?;
         let t0 = std::time::Instant::now();
-        if settings.remove_bg {
-            matte::Matte::shared(settings.bg_model)?.apply(&mut frame)?;
-            eprintln!(
-                "background removed in {:.1} ms",
-                t0.elapsed().as_secs_f64() * 1e3
-            );
-        }
         let (_, img) = ascii::frame_to_image(&frame, &settings, &atlas);
         eprintln!(
             "converted in {:.1} ms -> {}x{}",

@@ -9,7 +9,6 @@
 //!    changes therefore never need a re-render.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow};
 use rayon::prelude::*;
@@ -27,16 +26,13 @@ const SHAPE_WEIGHT: f32 = 6.0;
 const SHAPE_FULL_STD: f32 = 0.04;
 /// Below this std-dev a cell is treated as flat and uses the brightness ramp.
 const SHAPE_MIN_STD: f32 = 0.008;
-/// Cells with less mean opacity than this become empty when the background is removed.
-const ALPHA_CUTOFF: f32 = 0.35;
 
-/// A packed RGB24 image, optionally with an alpha mask (from background removal).
+/// A packed RGB24 image.
 #[derive(Clone)]
 pub struct RgbFrame {
     pub width: usize,
     pub height: usize,
     pub data: Vec<u8>,
-    pub alpha: Option<Arc<Vec<u8>>>,
 }
 
 impl RgbFrame {
@@ -45,7 +41,6 @@ impl RgbFrame {
             width,
             height,
             data,
-            alpha: None,
         }
     }
 }
@@ -198,42 +193,6 @@ impl Aspect {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BgModel {
-    /// U²-Net-p: small and fast.
-    Fast,
-    /// IS-Net general use: large, slow, clean edges.
-    Quality,
-}
-
-impl BgModel {
-    pub const ALL: [Self; 2] = [Self::Fast, Self::Quality];
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Fast => "Fast",
-            Self::Quality => "High quality (slower)",
-        }
-    }
-    pub fn file_name(self) -> &'static str {
-        match self {
-            Self::Fast => "u2netp.onnx",
-            Self::Quality => "isnet-general-use.onnx",
-        }
-    }
-    pub fn url(self) -> String {
-        format!(
-            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/{}",
-            self.file_name()
-        )
-    }
-    pub fn size_bytes(self) -> u64 {
-        match self {
-            Self::Fast => 4_574_861,
-            Self::Quality => 178_648_008,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -258,8 +217,6 @@ pub struct Settings {
     pub gamma: f32,
     pub saturation: f32,
     pub invert: bool,
-    pub remove_bg: bool,
-    pub bg_model: BgModel,
 }
 
 impl Default for Settings {
@@ -283,8 +240,6 @@ impl Default for Settings {
             gamma: 1.0,
             saturation: 1.1,
             invert: false,
-            remove_bg: false,
-            bg_model: BgModel::Fast,
         }
     }
 }
@@ -300,7 +255,6 @@ pub struct ConvertKey {
     detail: u32,
     adjust: [u32; 4],
     invert: bool,
-    remove_bg: Option<BgModel>,
 }
 
 impl Settings {
@@ -325,7 +279,6 @@ impl Settings {
             },
             adjust: [self.brightness, self.contrast, self.gamma, self.saturation].map(f32::to_bits),
             invert: self.invert,
-            remove_bg: self.remove_bg.then_some(self.bg_model),
         }
     }
 
@@ -342,8 +295,6 @@ impl Settings {
         self.gamma = other.gamma;
         self.saturation = other.saturation;
         self.invert = other.invert;
-        self.remove_bg = other.remove_bg;
-        self.bg_model = other.bg_model;
     }
 }
 
@@ -702,22 +653,19 @@ pub fn output_size(cols: usize, rows: usize, s: &Settings, atlas: &GlyphAtlas) -
     (w + (w & 1), h + (h & 1))
 }
 
-/// Area-average `frame` into an `out_w x out_h` grid of 0..1 RGBA (alpha = 1 without a mask).
-fn sample_grid(frame: &RgbFrame, out_w: usize, out_h: usize) -> Vec<[f32; 4]> {
+/// Area-average `frame` into an `out_w x out_h` grid of 0..1 RGB.
+fn sample_grid(frame: &RgbFrame, out_w: usize, out_h: usize) -> Vec<[f32; 3]> {
     let (sw, sh) = (frame.width, frame.height);
-    let alpha = frame.alpha.as_deref();
     // Fast path: the decoder already scaled the frame to the sample grid.
     if (sw, sh) == (out_w, out_h) {
         return (0..out_w * out_h)
             .into_par_iter()
             .map(|i| {
                 let p = &frame.data[i * 3..i * 3 + 3];
-                let a = alpha.map_or(1.0, |a| a[i] as f32 / 255.0);
                 [
                     p[0] as f32 / 255.0,
                     p[1] as f32 / 255.0,
                     p[2] as f32 / 255.0,
-                    a,
                 ]
             })
             .collect();
@@ -728,13 +676,12 @@ fn sample_grid(frame: &RgbFrame, out_w: usize, out_h: usize) -> Vec<[f32; 4]> {
         (a, b)
     };
     let xs: Vec<(usize, usize)> = (0..out_w).map(|i| span(i, sw, out_w)).collect();
-    let mut out = vec![[0f32; 4]; out_w * out_h];
+    let mut out = vec![[0f32; 3]; out_w * out_h];
     out.par_chunks_mut(out_w).enumerate().for_each(|(oy, row)| {
         let (y0, y1) = span(oy, sh, out_h);
-        let mut acc = vec![[0u32; 4]; out_w];
+        let mut acc = vec![[0u32; 3]; out_w];
         for y in y0..y1 {
             let src = &frame.data[y * sw * 3..(y + 1) * sw * 3];
-            let arow = alpha.map(|a| &a[y * sw..(y + 1) * sw]);
             for (ox, &(x0, x1)) in xs.iter().enumerate() {
                 let a = &mut acc[ox];
                 for p in src[x0 * 3..x1 * 3].as_chunks::<3>().0 {
@@ -742,10 +689,6 @@ fn sample_grid(frame: &RgbFrame, out_w: usize, out_h: usize) -> Vec<[f32; 4]> {
                     a[1] += p[1] as u32;
                     a[2] += p[2] as u32;
                 }
-                a[3] += match arow {
-                    Some(r) => r[x0..x1].iter().map(|&v| v as u32).sum(),
-                    None => 255 * (x1 - x0) as u32,
-                };
             }
         }
         let rows = (y1 - y0) as f32;
@@ -830,27 +773,15 @@ pub fn convert_sized(
         let mut px = [[0f32; 3]; SUB_N];
         let mut lum = [0f32; SUB_N];
         for (c, cell) in row.iter_mut().enumerate() {
-            let mut alpha = 0.0;
             for sy in 0..SUB_H {
                 let base = (r * SUB_H + sy) * gw + c * SUB_W;
                 for sx in 0..SUB_W {
                     let i = sy * SUB_W + sx;
-                    let [cr, cg, cb, a] = samples[base + sx];
-                    // Removed background fades to black after the adjustments,
-                    // so "invert" can't turn it white.
-                    px[i] = adj.apply([cr, cg, cb]).map(|v| v * a);
+                    px[i] = adj.apply(samples[base + sx]);
                     lum[i] = luma(px[i]);
-                    alpha += a;
                 }
             }
-            *cell = if alpha / (SUB_N as f32) < ALPHA_CUTOFF {
-                Cell {
-                    glyph: atlas.space,
-                    color: [0, 0, 0],
-                }
-            } else {
-                char_cell(&px, &lum, s, atlas)
-            };
+            *cell = char_cell(&px, &lum, s, atlas);
         }
     });
     CellGrid { cols, rows, cells }
@@ -1054,20 +985,6 @@ mod tests {
         let (_, _, vc, vr) = visible_cells(200, 53, Aspect::Square, &atlas);
         let (w, h) = (vc * atlas.cell_w, vr * atlas.cell_h);
         assert!((w as f64 / h as f64 - 1.0).abs() < 0.05, "{w}x{h}");
-    }
-
-    #[test]
-    fn removed_background_is_blank() {
-        let atlas = GlyphAtlas::new(DEFAULT_FONT, 14.0, &Charset::Full.chars("")).unwrap();
-        let mut frame = RgbFrame::new(80, 80, vec![200; 80 * 80 * 3]);
-        frame.alpha = Some(Arc::new(vec![0; 80 * 80]));
-        let s = Settings {
-            columns: 10,
-            invert: true,
-            ..Settings::default()
-        };
-        let text = to_text(&convert(&frame, &s, &atlas), &s, &atlas);
-        assert!(text.chars().all(|c| c == ' ' || c == '\n'));
     }
 
     #[test]

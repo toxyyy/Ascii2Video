@@ -10,12 +10,11 @@ use crossbeam_channel::{Receiver, bounded};
 use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions, Vec2};
 
 use crate::ascii::{
-    self, Aspect, BgMode, BgModel, CellGrid, Charset, ColorMode, ConvertKey, GlyphAtlas,
-    RenderMode, RgbFrame, Settings,
+    self, Aspect, BgMode, CellGrid, Charset, ColorMode, ConvertKey, GlyphAtlas, RenderMode,
+    RgbFrame, Settings,
 };
 use crate::glass;
 use crate::jobs::{self, ExportJob, ExportRequest, Player, Prerender};
-use crate::matte::{self, Download, Matte};
 use crate::sound;
 use crate::updater::{self, Release};
 use crate::video::{self, EncodeOptions, VideoCodec, VideoInfo};
@@ -118,8 +117,6 @@ struct Source {
     frame: RgbFrame,
 }
 
-type MaskResult = (u64, BgModel, Result<Vec<u8>>);
-
 pub struct AsciiApp {
     settings: Settings,
     encode: EncodeOptions,
@@ -134,11 +131,8 @@ pub struct AsciiApp {
     want_time: Option<f64>,
     grab_rx: Option<Receiver<(f64, Result<RgbFrame>)>>,
 
-    /// Background mask for a source frame: (source id, model, mask).
-    mask: Option<(u64, BgModel, Arc<Vec<u8>>)>,
-    mask_rx: Option<Receiver<MaskResult>>,
-    /// Last live conversion: (source id, settings key, masked, grid).
-    live: Option<(u64, ConvertKey, bool, Arc<CellGrid>)>,
+    /// Last live conversion: (source id, settings key, grid).
+    live: Option<(u64, ConvertKey, Arc<CellGrid>)>,
 
     /// Pre-rendered character grids for the whole video.
     prerender: Option<Prerender>,
@@ -183,9 +177,6 @@ pub struct AsciiApp {
     ffmpeg_install: Option<Receiver<Result<()>>>,
     /// (h264_nvenc, hevc_nvenc) once probed.
     nvenc: Arc<Mutex<Option<(bool, bool)>>>,
-    /// Which background-removal models are on disk, indexed like `BgModel::ALL`.
-    models: [bool; 2],
-    download: Option<Download>,
 
     /// Solid black or frosted glass.
     look: Appearance,
@@ -224,7 +215,7 @@ fn start_update_check(ctx: &egui::Context) -> UpdateState {
 
 impl AsciiApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>) -> Self {
-        let mut settings: Settings = cc
+        let settings: Settings = cc
             .storage
             .and_then(|s| eframe::get_value(s, "settings"))
             .unwrap_or_default();
@@ -245,11 +236,6 @@ impl AsciiApp {
             probe_nvenc(&nvenc, &cc.egui_ctx);
         }
 
-        let models = BgModel::ALL.map(|m| matte::find_model(m).is_some());
-        if settings.remove_bg && !models[settings.bg_model as usize] {
-            settings.remove_bg = false;
-        }
-
         let atlas = GlyphAtlas::new(
             ascii::DEFAULT_FONT,
             settings.font_size,
@@ -267,8 +253,6 @@ impl AsciiApp {
             time: 0.0,
             want_time: None,
             grab_rx: None,
-            mask: None,
-            mask_rx: None,
             live: None,
             prerender: None,
             prerender_too_big: false,
@@ -297,8 +281,6 @@ impl AsciiApp {
             ffmpeg_ok,
             ffmpeg_install: None,
             nvenc,
-            models,
-            download: None,
             look,
             glass_applied: None,
             glass_supported: true,
@@ -554,10 +536,6 @@ impl AsciiApp {
         ((t * self.fps() + 1e-6).floor().max(0.0) as usize).min(self.frame_count() - 1)
     }
 
-    fn model_present(&self, m: BgModel) -> bool {
-        self.models[m as usize]
-    }
-
     /// Settings actually used for conversion (stills ignore the aspect option).
     fn effective_settings(&self) -> Settings {
         let mut s = self.settings.clone();
@@ -606,7 +584,6 @@ impl AsciiApp {
                 self.render_watch = false;
                 self.video = Some(info);
                 self.source = None;
-                self.mask = None;
                 self.live = None;
                 self.shown = None;
                 self.full_size = None;
@@ -644,22 +621,6 @@ impl AsciiApp {
         self.grab_rx = Some(rx);
     }
 
-    fn request_mask(&mut self, ctx: &egui::Context) {
-        if self.mask_rx.is_some() {
-            return;
-        }
-        let Some(src) = &self.source else { return };
-        let (id, frame, kind) = (src.id, src.frame.clone(), self.settings.bg_model);
-        let (tx, rx) = bounded(1);
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let res = Matte::shared(kind).and_then(|m| m.mask(&frame));
-            let _ = tx.send((id, kind, res));
-            ctx.request_repaint();
-        });
-        self.mask_rx = Some(rx);
-    }
-
     fn poll(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.grab_rx
             && let Ok((_, res)) = rx.try_recv()
@@ -671,20 +632,6 @@ impl AsciiApp {
             }
         }
         self.pump_grab(ctx);
-
-        if let Some(rx) = &self.mask_rx
-            && let Ok((id, kind, res)) = rx.try_recv()
-        {
-            self.mask_rx = None;
-            match res {
-                Ok(m) => self.mask = Some((id, kind, Arc::new(m))),
-                Err(e) => {
-                    self.settings.remove_bg = false;
-                    self.message = Some((format!("Background removal failed: {e:#}"), true));
-                }
-            }
-            self.dirty = true;
-        }
 
         if let Some(p) = &self.player {
             let next = p.latest.lock().unwrap().take();
@@ -735,18 +682,6 @@ impl AsciiApp {
         {
             self.message = Some((format!("Pre-render failed: {e}"), true));
         }
-
-        if let Some(d) = &self.download
-            && d.finished.load(Ordering::Relaxed)
-        {
-            if let Some(e) = d.error.lock().unwrap().clone() {
-                self.message = Some((format!("Model download failed: {e}"), true));
-            } else {
-                self.message = Some(("Background-removal model downloaded.".into(), false));
-            }
-            self.download = None;
-            self.models = BgModel::ALL.map(|m| matte::find_model(m).is_some());
-        }
     }
 
     /// Starts (or restarts) the pre-render with the current settings.
@@ -754,9 +689,6 @@ impl AsciiApp {
         let Some(info) = self.video.clone() else {
             return;
         };
-        if self.settings.remove_bg && !self.model_present(self.settings.bg_model) {
-            self.settings.remove_bg = false;
-        }
         self.playback = None;
         self.prerender = None;
         self.cached = None;
@@ -815,7 +747,7 @@ impl AsciiApp {
     }
 
     /// The grid to show for the current time: from the cache if possible, else converted live.
-    fn current_grid(&mut self, ctx: &egui::Context) -> Option<Shown> {
+    fn current_grid(&mut self) -> Option<Shown> {
         if self.is_video()
             && let Some(pre) = &self.prerender
         {
@@ -840,22 +772,10 @@ impl AsciiApp {
 
         let eff = self.effective_settings();
         let src_id = self.source.as_ref()?.id;
-        let want_mask = eff.remove_bg && self.player.is_none() && self.model_present(eff.bg_model);
-        let mask = match &self.mask {
-            Some((id, m, a)) if want_mask && *id == src_id && *m == eff.bg_model => Some(a.clone()),
-            _ => None,
-        };
-        if want_mask && mask.is_none() {
-            self.request_mask(ctx);
-            if self.shown.is_some() {
-                return self.shown.clone(); // keep the old frame until the mask is ready
-            }
-        }
         let key = eff.convert_key();
-        if let Some((id, k, masked, g)) = &self.live
+        if let Some((id, k, g)) = &self.live
             && *id == src_id
             && *k == key
-            && *masked == mask.is_some()
         {
             return Some(Shown {
                 grid: g.clone(),
@@ -864,16 +784,9 @@ impl AsciiApp {
         }
         let src = &self.source.as_ref()?.frame;
         let t0 = Instant::now();
-        let grid = Arc::new(match &mask {
-            Some(m) => {
-                let mut f = src.clone();
-                f.alpha = Some(m.clone());
-                ascii::convert(&f, &eff, &self.atlas)
-            }
-            None => ascii::convert(src, &eff, &self.atlas),
-        });
+        let grid = Arc::new(ascii::convert(src, &eff, &self.atlas));
         self.convert_ms = t0.elapsed().as_secs_f32() * 1000.0;
-        self.live = Some((src_id, key, mask.is_some(), grid.clone()));
+        self.live = Some((src_id, key, grid.clone()));
         Some(Shown {
             grid,
             atlas: self.atlas.clone(),
@@ -899,7 +812,7 @@ impl AsciiApp {
     /// Draws the current frame into the preview texture at `scale_for(full output size)`.
     fn redraw(&mut self, ctx: &egui::Context, scale_for: impl Fn((usize, usize)) -> f32) {
         self.dirty = false;
-        let Some(shown) = self.current_grid(ctx) else {
+        let Some(shown) = self.current_grid() else {
             return;
         };
         let eff = self.effective_settings();
@@ -1245,8 +1158,6 @@ impl AsciiApp {
             self.chars_section(ui);
             section(ui, "Colour");
             self.color_section(ui);
-            section(ui, "Background removal");
-            self.bg_removal_section(ui);
             if section_with_reset(
                 ui,
                 "Image adjustments",
@@ -1470,93 +1381,6 @@ impl AsciiApp {
             BgMode::Tinted => {
                 ui.add(egui::Slider::new(&mut s.bg_tint, 0.0..=1.0).text("tint strength"));
             }
-        }
-    }
-
-    fn bg_removal_section(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        let present = self.model_present(self.settings.bg_model);
-        let on = self.settings.remove_bg;
-        let toggle = ui
-            .add_enabled(
-                present,
-                egui::Button::new(
-                    RichText::new(if on {
-                        "Background removed"
-                    } else {
-                        "Remove background"
-                    })
-                    .size(14.0)
-                    .color(if on {
-                        Color32::BLACK
-                    } else {
-                        Color32::from_gray(225)
-                    }),
-                )
-                .fill(if on { ACCENT } else { Color32::from_gray(34) })
-                .min_size(Vec2::new(ui.available_width(), 30.0)),
-            )
-            .on_hover_text(if on {
-                "Click to bring the background back."
-            } else {
-                "Cut the subject out; the rest takes the background colour."
-            })
-            .on_disabled_hover_text("Download the model first.");
-        if toggle.clicked() {
-            self.settings.remove_bg = !on;
-        }
-        egui::ComboBox::from_label("model")
-            .selected_text(self.settings.bg_model.label())
-            .show_ui(ui, |ui| {
-                for m in BgModel::ALL {
-                    ui.selectable_value(&mut self.settings.bg_model, m, m.label());
-                }
-            });
-        let kind = self.settings.bg_model;
-        if !self.model_present(kind) {
-            self.settings.remove_bg = false;
-            match &self.download {
-                Some(d) if d.kind == kind => {
-                    ui.add(
-                        egui::ProgressBar::new(d.fraction())
-                            .desired_width(220.0)
-                            .fill(ACCENT.gamma_multiply(0.8))
-                            .text(format!("Downloading… {:.0}%", d.fraction() * 100.0)),
-                    );
-                    ctx.request_repaint_after(Duration::from_millis(200));
-                }
-                Some(_) => {
-                    ui.label(
-                        RichText::new("Another model is downloading…")
-                            .weak()
-                            .small(),
-                    );
-                }
-                None => {
-                    if ui
-                        .add(IconButton::new(Icon::Download).text("Download model"))
-                        .on_hover_text(format!("From {}", kind.url()))
-                        .clicked()
-                    {
-                        match Download::start(kind, ctx.clone()) {
-                            Ok(d) => self.download = Some(d),
-                            Err(e) => self.message = Some((format!("{e:#}"), true)),
-                        }
-                    }
-                }
-            }
-        }
-        let hint = if self.is_video() {
-            "Runs locally on the CPU. The removed area takes the background colour. Video renders at roughly 5 fps with the fast model."
-        } else {
-            "Runs locally on the CPU. The removed area takes the background colour."
-        };
-        ui.label(RichText::new(hint).weak().small());
-        if self.mask_rx.is_some() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(RichText::new("Finding the subject…").weak());
-            });
         }
     }
 
