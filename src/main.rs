@@ -2,9 +2,11 @@
 
 mod app;
 mod ascii;
+mod glass;
 mod jobs;
 mod matte;
 mod sound;
+mod updater;
 mod video;
 mod widgets;
 
@@ -39,7 +41,10 @@ fn main() -> eframe::Result {
             .with_decorations(false)
             .with_resizable(true)
             .with_icon(std::sync::Arc::new(widgets::app_icon(64)))
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            // Lets the frosted-glass setting show the desktop blur through the window.
+            // In the solid look everything is painted opaque, so nothing changes.
+            .with_transparent(true),
         // Don't block on vsync when presenting. Windows repaints the window several times per
         // mouse move while it is being dragged; waiting for a monitor refresh on each of those
         // capped window movement at about a third of the refresh rate. The app only repaints
@@ -49,6 +54,7 @@ fn main() -> eframe::Result {
                 present_mode: egui_wgpu::wgpu::PresentMode::AutoNoVsync,
                 desired_maximum_frame_latency: Some(2),
             },
+            wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(glass_setup()),
             ..Default::default()
         },
         ..Default::default()
@@ -58,6 +64,19 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| Ok(Box::new(app::AsciiApp::new(cc, initial)))),
     )
+}
+
+/// Direct3D 12 with a DirectComposition swap chain: the one Windows setup where wgpu keeps
+/// the window's alpha, which the frosted-glass look needs. Other systems keep the defaults.
+fn glass_setup() -> egui_wgpu::WgpuSetupCreateNew {
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
+        let d = &mut setup.instance_descriptor;
+        d.backends = egui_wgpu::wgpu::Backends::DX12;
+        d.backend_options.dx12.presentation_system =
+            egui_wgpu::wgpu::Dx12SwapchainKind::DxgiFromVisual;
+    }
+    setup
 }
 
 /// `ascii2video --headless <input> <output.png|output.mp4> [options…]`
@@ -83,7 +102,9 @@ fn headless(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
     let mut opts = video::EncodeOptions::default();
     let mut time = 0.0;
     for a in rest.iter().filter_map(|a| a.to_str()) {
-        if let Ok(t) = a.parse::<f64>() {
+        if a == "444" {
+            opts.chroma444 = true;
+        } else if let Ok(t) = a.parse::<f64>() {
             time = t;
         } else if a == "shape" {
             settings.render_mode = ascii::RenderMode::Shape;
@@ -96,8 +117,6 @@ fn headless(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
             } else {
                 ascii::BgModel::Quality
             };
-        } else if a == "444" {
-            opts.chroma444 = true;
         } else if let Some(r) = ascii::Aspect::ALL.into_iter().find(|r| r.label() == a) {
             settings.aspect = r;
         } else if let Some(c) = video::VideoCodec::ALL

@@ -17,10 +17,40 @@ pub const TITLE_BAR_HEIGHT: f32 = 34.0;
 // Theme
 // ---------------------------------------------------------------------------
 
-pub fn apply_theme(ctx: &egui::Context) {
+/// How the window itself looks (app settings in the title bar).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Appearance {
+    /// Frosted glass: the blurred desktop shows through the panels.
+    pub glass: bool,
+    /// How dark the glass is, 0 = clear, 1 = solid black.
+    pub tint: f32,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            glass: false,
+            tint: 0.55,
+        }
+    }
+}
+
+impl Appearance {
+    /// Fill for panels and the title bar.
+    pub fn panel_fill(self) -> Color32 {
+        if self.glass {
+            Color32::from_black_alpha((self.tint.clamp(0.0, 1.0) * 255.0) as u8)
+        } else {
+            Color32::BLACK
+        }
+    }
+}
+
+pub fn apply_theme(ctx: &egui::Context, look: Appearance) {
     let mut v = egui::Visuals::dark();
     let grey = |n: u8| Color32::from_rgb(n, n, n);
-    v.panel_fill = Color32::BLACK;
+    v.panel_fill = look.panel_fill();
     v.window_fill = grey(10);
     v.extreme_bg_color = grey(8);
     v.faint_bg_color = grey(13);
@@ -34,8 +64,8 @@ pub fn apply_theme(ctx: &egui::Context) {
     v.hyperlink_color = ACCENT;
 
     let w = &mut v.widgets;
-    w.noninteractive.bg_fill = Color32::BLACK;
-    w.noninteractive.weak_bg_fill = Color32::BLACK;
+    w.noninteractive.bg_fill = look.panel_fill();
+    w.noninteractive.weak_bg_fill = look.panel_fill();
     w.noninteractive.bg_stroke = Stroke::new(1.0, grey(28));
     w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
     for (state, fill) in [
@@ -158,6 +188,8 @@ pub enum Icon {
     Maximize,
     Restore,
     Close,
+    Settings,
+    Update,
 }
 
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -327,6 +359,30 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.line_segment([p(-0.55, -0.55), p(0.55, 0.55)], st);
             painter.line_segment([p(0.55, -0.55), p(-0.55, 0.55)], st);
         }
+        Icon::Settings => {
+            // Gear: eight teeth around a ring.
+            let st = Stroke::new(1.6, color);
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::TAU / 8.0;
+                let (sn, cs) = a.sin_cos();
+                painter.line_segment([p(cs * 0.5, sn * 0.5), p(cs * 0.85, sn * 0.85)], st);
+            }
+            painter.circle_stroke(c, s * 0.52, st);
+            painter.circle_stroke(c, s * 0.2, Stroke::new(1.2, color));
+        }
+        Icon::Update => {
+            // Arrow down into a tray.
+            let st = Stroke::new(1.6, color);
+            painter.line_segment([p(0.0, -0.85), p(0.0, 0.3)], st);
+            painter.add(Shape::line(
+                vec![p(-0.45, -0.15), p(0.0, 0.3), p(0.45, -0.15)],
+                st,
+            ));
+            painter.add(Shape::line(
+                vec![p(-0.8, 0.35), p(-0.8, 0.8), p(0.8, 0.8), p(0.8, 0.35)],
+                st,
+            ));
+        }
     }
 }
 
@@ -438,7 +494,9 @@ impl Widget for IconButton<'_> {
 // ---------------------------------------------------------------------------
 
 /// Custom window title bar: logo + name on the left, window controls on the right.
-pub fn title_bar(ui: &mut Ui) {
+/// Paints the title bar and returns the x where the window buttons start, so the app can
+/// put its own buttons to their left.
+pub fn title_bar(ui: &mut Ui) -> f32 {
     let ctx = ui.ctx().clone();
     let rect = ui.max_rect();
     let painter = ui.painter().clone();
@@ -511,6 +569,85 @@ pub fn title_bar(ui: &mut Ui) {
             }
         }
     }
+    x
+}
+
+/// A title-bar button with just an icon, like the window buttons.
+pub fn title_icon_button(ui: &mut Ui, rect: Rect, icon: Icon, active: bool, id: &str) -> Response {
+    let resp = ui.interact(rect, Id::unique(("title_icon", id)), Sense::click());
+    if resp.hovered() || active {
+        ui.painter()
+            .rect_filled(rect, 0.0, Color32::from_rgb(28, 28, 28));
+    }
+    let color = if resp.hovered() || active {
+        Color32::WHITE
+    } else {
+        TEXT
+    };
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(rect.center(), Vec2::splat(14.0)),
+        icon,
+        color,
+    );
+    resp
+}
+
+/// The "Update" pill in the title bar: bright green so it stands out, with the download
+/// progress filling it while the new version comes in. `progress` = None before the click.
+pub fn update_pill(ui: &mut Ui, right: f32, label: &str, progress: Option<f32>) -> (Response, f32) {
+    let font = egui::FontId::proportional(13.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, Color32::BLACK);
+    let bar = ui.max_rect();
+    let size = Vec2::new(galley.size().x + 44.0, 24.0);
+    let rect = Rect::from_min_size(
+        Pos2::new(right - 10.0 - size.x, bar.center().y - size.y / 2.0),
+        size,
+    );
+    let resp = ui.interact(rect, Id::unique("update_pill"), Sense::click());
+    let painter = ui.painter();
+    let radius = CornerRadius::same(12);
+    let bright = Color32::from_rgb(120, 255, 180);
+    // Soft glow around it.
+    for (grow, a) in [(5.0, 18), (3.0, 34), (1.5, 60)] {
+        painter.rect_filled(
+            rect.expand(grow),
+            CornerRadius::same(12 + grow as u8),
+            Color32::from_rgba_unmultiplied(70, 225, 150, a),
+        );
+    }
+    match progress {
+        None => {
+            painter.rect_filled(rect, radius, if resp.hovered() { bright } else { ACCENT });
+        }
+        Some(f) => {
+            painter.rect_filled(rect, radius, Color32::from_rgb(20, 60, 42));
+            let mut done = rect;
+            done.set_width((rect.width() * f.clamp(0.0, 1.0)).max(24.0));
+            painter.rect_filled(done, radius, ACCENT);
+        }
+    }
+    let text_color = Color32::from_rgb(4, 24, 14);
+    paint_icon(
+        painter,
+        Rect::from_center_size(
+            Pos2::new(rect.left() + 16.0, rect.center().y),
+            Vec2::splat(12.0),
+        ),
+        Icon::Update,
+        text_color,
+    );
+    painter.galley(
+        Pos2::new(rect.left() + 28.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        text_color,
+    );
+    if progress.is_none() && resp.hovered() {
+        resp.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    (resp, rect.left() - 10.0)
 }
 
 /// Lets the borderless window be resized from its edges and corners.
@@ -789,25 +926,29 @@ pub fn progress_overlay(ui: &Ui, rect: Rect, text: &str, fraction: f32) {
     render_gradient(painter, fill, bar.width());
 }
 
-/// Dark red at the start of a render, bright red at the end.
-pub const RENDER_START: Color32 = Color32::from_rgb(110, 10, 18);
-pub const RENDER_END: Color32 = Color32::from_rgb(255, 64, 64);
+/// Render progress colours: red when it starts, through orange and yellow, green when done.
+const PROGRESS_STOPS: [Color32; 4] = [
+    Color32::from_rgb(235, 60, 60),
+    Color32::from_rgb(245, 145, 45),
+    Color32::from_rgb(240, 215, 60),
+    Color32::from_rgb(70, 215, 110),
+];
 
-/// Fills `rect` (the done part of a bar `full_width` wide) with the red render gradient,
-/// so the colour at any point says how far along the whole render that point is.
+/// The colour of a render that is `fraction` (0..1) done.
+pub fn progress_color(fraction: f32) -> Color32 {
+    let f = fraction.clamp(0.0, 1.0) * (PROGRESS_STOPS.len() - 1) as f32;
+    let i = (f.floor() as usize).min(PROGRESS_STOPS.len() - 2);
+    lerp_color(PROGRESS_STOPS[i], PROGRESS_STOPS[i + 1], f - i as f32)
+}
+
+/// Fills `rect` (the done part of a bar `full_width` wide) in one colour that says how far
+/// along the whole render is.
 pub fn render_gradient(painter: &egui::Painter, rect: Rect, full_width: f32) {
     if rect.width() <= 0.0 {
         return;
     }
-    let end = lerp_color(RENDER_START, RENDER_END, rect.width() / full_width.max(1.0));
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(rect.left_top(), RENDER_START);
-    mesh.colored_vertex(rect.right_top(), end);
-    mesh.colored_vertex(rect.right_bottom(), end);
-    mesh.colored_vertex(rect.left_bottom(), RENDER_START);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    painter.add(mesh);
+    let color = progress_color(rect.width() / full_width.max(1.0));
+    painter.rect_filled(rect, rect.height() / 2.0, color);
 }
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -851,7 +992,7 @@ pub struct TimelineResponse {
 }
 
 /// A tall seek bar: played part in the accent colour, pre-rendered part lighter grey
-/// (a red gradient while the render is still running), export range marked underneath,
+/// (red to green by progress while the render is still running), export range marked underneath,
 /// and a hover tooltip with the time.
 pub fn timeline(
     ui: &mut Ui,

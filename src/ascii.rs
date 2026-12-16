@@ -210,8 +210,8 @@ impl BgModel {
     pub const ALL: [Self; 2] = [Self::Fast, Self::Quality];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Fast => "Fast (U²-Net-p, 4.6 MB)",
-            Self::Quality => "High quality (IS-Net, 179 MB, slow)",
+            Self::Fast => "Fast",
+            Self::Quality => "High quality (slower)",
         }
     }
     pub fn file_name(self) -> &'static str {

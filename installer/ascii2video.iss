@@ -2,7 +2,7 @@
 
 #define AppName "Ascii2Video"
 #ifndef AppVersion
-  #define AppVersion "0.2.1"
+  #define AppVersion "0.3.0"
 #endif
 
 [Setup]
@@ -46,12 +46,19 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\ascii2video.exe"; Tasks: desk
 ; FFmpeg is required. Installed once, only when it isn't already on this PC.
 Filename: "winget"; Parameters: "install -e --id Gyan.FFmpeg --silent --accept-package-agreements --accept-source-agreements --disable-interactivity"; StatusMsg: "Installing FFmpeg (needed to read and export videos)…"; Flags: waituntilterminated runhidden; Check: FfmpegMissing
 Filename: "{app}\ascii2video.exe"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
+; In-app updates install silently with /update=1; reopen the app when they're done.
+Filename: "{app}\ascii2video.exe"; Flags: nowait runasoriginaluser; Check: IsAppUpdate
 
 [UninstallDelete]
 ; Models downloaded from inside the app.
 Type: filesandordirs; Name: "{localappdata}\Ascii2Video\models"
 
 [Code]
+function IsAppUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:update|0}') = '1';
+end;
+
 function FfmpegMissing: Boolean;
 var
   Code: Integer;

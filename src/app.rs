@@ -13,11 +13,13 @@ use crate::ascii::{
     self, Aspect, BgMode, BgModel, CellGrid, Charset, ColorMode, ConvertKey, GlyphAtlas,
     RenderMode, RgbFrame, Settings,
 };
+use crate::glass;
 use crate::jobs::{self, ExportJob, ExportRequest, Player, Prerender};
 use crate::matte::{self, Download, Matte};
 use crate::sound;
+use crate::updater::{self, Release};
 use crate::video::{self, EncodeOptions, VideoCodec, VideoInfo};
-use crate::widgets::{self, ACCENT, Icon, IconButton, StaleAction};
+use crate::widgets::{self, ACCENT, Appearance, Icon, IconButton, StaleAction};
 
 const MEDIA_EXTS: &[&str] = &[
     "mp4", "mkv", "mov", "avi", "webm", "m4v", "wmv", "flv", "mpg", "mpeg", "ts", "gif", "png",
@@ -184,6 +186,40 @@ pub struct AsciiApp {
     /// Which background-removal models are on disk, indexed like `BgModel::ALL`.
     models: [bool; 2],
     download: Option<Download>,
+
+    /// Solid black or frosted glass.
+    look: Appearance,
+    /// The backdrop state last sent to Windows (`None` = not yet).
+    glass_applied: Option<bool>,
+    glass_supported: bool,
+    /// Window size the GDI surface was last cleared at.
+    glass_size: Option<egui::Vec2>,
+    glass_clears: u32,
+    update: UpdateState,
+}
+
+/// The auto updater, shown as a button at the right of the title bar.
+enum UpdateState {
+    Checking(Receiver<Result<Option<Release>>>),
+    UpToDate,
+    Available(Release),
+    Downloading {
+        release: Release,
+        done: Arc<std::sync::atomic::AtomicU64>,
+        rx: Receiver<Result<PathBuf>>,
+    },
+    Failed(Release, String),
+    CheckFailed(String),
+}
+
+fn start_update_check(ctx: &egui::Context) -> UpdateState {
+    let (tx, rx) = bounded(1);
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(updater::check());
+        ctx.request_repaint();
+    });
+    UpdateState::Checking(rx)
 }
 
 impl AsciiApp {
@@ -197,7 +233,11 @@ impl AsciiApp {
             .and_then(|s| eframe::get_value(s, "encode"))
             .unwrap_or_default();
 
-        widgets::apply_theme(&cc.egui_ctx);
+        let look: Appearance = cc
+            .storage
+            .and_then(|s| eframe::get_value(s, "appearance"))
+            .unwrap_or_default();
+        widgets::apply_theme(&cc.egui_ctx, look);
 
         let nvenc = Arc::new(Mutex::new(None));
         let ffmpeg_ok = video::ffmpeg_available();
@@ -259,11 +299,168 @@ impl AsciiApp {
             nvenc,
             models,
             download: None,
+            look,
+            glass_applied: None,
+            glass_supported: true,
+            glass_size: None,
+            glass_clears: 0,
+            update: start_update_check(&cc.egui_ctx),
         };
         if let Some(p) = initial {
             app.open(&p, &cc.egui_ctx);
         }
         app
+    }
+
+    // -- Title bar: app settings and updates ---------------------------------
+
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        match &self.update {
+            UpdateState::Checking(rx) => {
+                if let Ok(res) = rx.try_recv() {
+                    self.update = match res {
+                        Ok(Some(r)) => UpdateState::Available(r),
+                        Ok(None) => UpdateState::UpToDate,
+                        Err(e) => UpdateState::CheckFailed(format!("{e:#}")),
+                    };
+                }
+            }
+            UpdateState::Downloading { release, rx, .. } => {
+                if let Ok(res) = rx.try_recv() {
+                    let release = release.clone();
+                    match res.and_then(|path| updater::install(&path)) {
+                        // The installer closes us anyway; leaving now makes that instant.
+                        Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                        Err(e) => self.update = UpdateState::Failed(release, format!("{e:#}")),
+                    }
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn start_update(&mut self, release: Release, ctx: &egui::Context) {
+        let done = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (tx, rx) = bounded(1);
+        let (r, d, c) = (release.clone(), done.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(updater::download(&r, &d));
+            c.request_repaint();
+        });
+        self.update = UpdateState::Downloading { release, done, rx };
+    }
+
+    /// The settings gear and, when there is a new version, the Update button, placed left
+    /// of the window buttons (`right` is where those start).
+    fn title_extras(&mut self, ui: &mut egui::Ui, right: f32) {
+        let ctx = ui.ctx().clone();
+        let bar = ui.max_rect();
+        let gear_rect = egui::Rect::from_min_max(
+            egui::pos2(right - 42.0, bar.min.y),
+            egui::pos2(right, bar.max.y),
+        );
+        let popup_id = egui::Id::unique("app_settings_popup");
+        let open = egui::Popup::is_id_open(&ctx, popup_id);
+        let gear = widgets::title_icon_button(ui, gear_rect, Icon::Settings, open, "gear")
+            .on_hover_text("App settings");
+        egui::Popup::from_toggle_button_response(&gear)
+            .id(popup_id)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .width(260.0)
+            .show(|ui| self.app_settings(ui));
+
+        let pill = match &self.update {
+            UpdateState::Available(r) => Some((format!("Update to {}", r.version), None)),
+            UpdateState::Downloading { release, done, .. } => {
+                let got = done.load(Ordering::Relaxed);
+                let f = if release.size > 0 {
+                    got as f32 / release.size as f32
+                } else {
+                    0.0
+                };
+                Some((
+                    if f >= 0.999 {
+                        "Installing…".to_string()
+                    } else {
+                        format!("Downloading {:.0}%", f * 100.0)
+                    },
+                    Some(f),
+                ))
+            }
+            UpdateState::Failed(r, _) => Some((format!("Retry update to {}", r.version), None)),
+            _ => None,
+        };
+        if let Some((label, progress)) = pill {
+            let (resp, _) = widgets::update_pill(ui, gear_rect.left(), &label, progress);
+            let resp = match &self.update {
+                UpdateState::Failed(_, e) => {
+                    resp.on_hover_text(format!("The last try failed: {e}"))
+                }
+                UpdateState::Available(_) => resp.on_hover_text(
+                    "Downloads the new version from GitHub, installs it and reopens the app.",
+                ),
+                _ => resp,
+            };
+            if resp.clicked()
+                && let UpdateState::Available(r) | UpdateState::Failed(r, _) = &self.update
+            {
+                let r = r.clone();
+                self.start_update(r, &ctx);
+            }
+        }
+    }
+
+    fn app_settings(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Appearance").strong());
+        let before = self.look;
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.look.glass, false, "OLED black");
+            ui.selectable_value(&mut self.look.glass, true, "Frosted glass");
+        });
+        ui.add_enabled(
+            self.look.glass,
+            egui::Slider::new(&mut self.look.tint, 0.0..=0.95)
+                .text("darkness")
+                .show_value(false),
+        );
+        if self.look.glass && !self.glass_supported {
+            ui.label(
+                RichText::new("No blur on this version of Windows (needs Windows 11 22H2 or newer); the window is only see-through.")
+                    .weak()
+                    .small(),
+            );
+        }
+        if self.look != before {
+            widgets::apply_theme(ui.ctx(), self.look);
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(RichText::new("Updates").strong());
+        ui.label(RichText::new(format!("Ascii2Video {}", updater::current_version())).weak());
+        let status = match &self.update {
+            UpdateState::Checking(_) => Some("Checking…".to_string()),
+            UpdateState::UpToDate => Some("You have the latest version.".to_string()),
+            UpdateState::Available(r) => Some(format!("Version {} is available.", r.version)),
+            UpdateState::Downloading { .. } => Some("Downloading the update…".to_string()),
+            UpdateState::Failed(_, e) => Some(format!("Update failed: {e}")),
+            UpdateState::CheckFailed(e) => Some(format!("Couldn't check: {e}")),
+        };
+        if let Some(s) = status {
+            ui.label(RichText::new(s).small());
+        }
+        let busy = matches!(
+            self.update,
+            UpdateState::Checking(_) | UpdateState::Downloading { .. }
+        );
+        if ui
+            .add_enabled(!busy, egui::Button::new("Check for updates"))
+            .clicked()
+        {
+            self.update = start_update_check(ui.ctx());
+        }
     }
 
     // -- FFmpeg -------------------------------------------------------------
@@ -1179,6 +1376,17 @@ impl AsciiApp {
         }
         if let Some((cols, rows, w, h)) = self.output_dims() {
             ui.label(RichText::new(format!("{cols}×{rows} characters → {w}×{h} px")).weak());
+            if is_video && video::upscale_for_420(&self.encode, w) {
+                ui.label(
+                    RichText::new(format!(
+                        "Video is saved at {}×{} so colours stay sharp.",
+                        w * 2,
+                        h * 2
+                    ))
+                    .weak()
+                    .small(),
+                );
+            }
             if is_video && w.max(h) > self.encode.codec.max_width() {
                 ui.colored_label(
                     Color32::YELLOW,
@@ -1268,11 +1476,35 @@ impl AsciiApp {
     fn bg_removal_section(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let present = self.model_present(self.settings.bg_model);
-        ui.add_enabled(
-            present,
-            egui::Checkbox::new(&mut self.settings.remove_bg, "remove background"),
-        )
-        .on_disabled_hover_text("Download the model first.");
+        let on = self.settings.remove_bg;
+        let toggle = ui
+            .add_enabled(
+                present,
+                egui::Button::new(
+                    RichText::new(if on {
+                        "Background removed"
+                    } else {
+                        "Remove background"
+                    })
+                    .size(14.0)
+                    .color(if on {
+                        Color32::BLACK
+                    } else {
+                        Color32::from_gray(225)
+                    }),
+                )
+                .fill(if on { ACCENT } else { Color32::from_gray(34) })
+                .min_size(Vec2::new(ui.available_width(), 30.0)),
+            )
+            .on_hover_text(if on {
+                "Click to bring the background back."
+            } else {
+                "Cut the subject out; the rest takes the background colour."
+            })
+            .on_disabled_hover_text("Download the model first.");
+        if toggle.clicked() {
+            self.settings.remove_bg = !on;
+        }
         egui::ComboBox::from_label("model")
             .selected_text(self.settings.bg_model.label())
             .show_ui(ui, |ui| {
@@ -1301,12 +1533,8 @@ impl AsciiApp {
                     );
                 }
                 None => {
-                    let mb = kind.size_bytes() as f64 / 1e6;
                     if ui
-                        .add(
-                            IconButton::new(Icon::Download)
-                                .text(&format!("Download model ({mb:.0} MB)")),
-                        )
+                        .add(IconButton::new(Icon::Download).text("Download model"))
                         .on_hover_text(format!("From {}", kind.url()))
                         .clicked()
                     {
@@ -1362,16 +1590,16 @@ impl AsciiApp {
         if nvenc.is_none() && self.ffmpeg_ok {
             ui.label(RichText::new("Checking for NVIDIA encoder…").weak().small());
         }
-        let label = if e.codec.is_nvenc() {
-            "quality (CQ, lower = better)"
-        } else {
-            "quality (CRF, lower = better)"
-        };
-        ui.add(egui::Slider::new(&mut e.quality, 0..=40).text(label));
-        ui.checkbox(&mut e.chroma444, "4:4:4 colour (sharper colour text)")
+        ui.checkbox(&mut e.chroma444, "4:4:4 colour (smaller file)")
             .on_hover_text(
-                "Keeps full colour resolution. Coloured text looks much crisper, but some players (browsers, phones) can't play it.",
+                "Off: the video is exported at double size so colours stay sharp and it plays everywhere. \
+                 On: normal size with full colour, a smaller file, but some players (browsers, phones) can't play it.",
             );
+        ui.label(
+            RichText::new("Always exported at the highest quality.")
+                .weak()
+                .small(),
+        );
         ui.checkbox(&mut e.audio, "include audio");
         ui.horizontal(|ui| {
             ui.checkbox(&mut e.custom_fps, "custom fps");
@@ -1768,8 +1996,31 @@ fn section_with_reset(ui: &mut egui::Ui, title: &str, tip: &str) -> bool {
 }
 
 impl eframe::App for AsciiApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.glass_applied != Some(self.look.glass) {
+            let ok = glass::apply(frame, self.look.glass);
+            if self.look.glass {
+                self.glass_supported = ok;
+                self.glass_clears = 30;
+            }
+            self.glass_applied = Some(self.look.glass);
+        }
+        if self.look.glass {
+            let size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+            // Windows can hand the window a fresh (white) surface on show and resize, so
+            // keep it black for a moment after each change.
+            if size != self.glass_size {
+                self.glass_size = size;
+                self.glass_clears = 30;
+            }
+            if self.glass_clears > 0 {
+                self.glass_clears -= 1;
+                glass::refresh(frame);
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+        self.poll_update(&ctx);
         widgets::resize_edges(&ctx);
 
         // Drag & drop.
@@ -1814,13 +2065,16 @@ impl eframe::App for AsciiApp {
         self.step_playback(&ctx);
 
         let bar_frame = egui::Frame::new()
-            .fill(Color32::BLACK)
+            .fill(self.look.panel_fill())
             .inner_margin(egui::Margin::ZERO);
         egui::Panel::top("title_bar")
             .exact_size(widgets::TITLE_BAR_HEIGHT)
             .frame(bar_frame)
             .show_separator_line(false)
-            .show(ui, widgets::title_bar);
+            .show(ui, |ui| {
+                let right = widgets::title_bar(ui);
+                self.title_extras(ui, right);
+            });
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(4.0);
             self.top_bar(ui);
@@ -1893,6 +2147,15 @@ impl eframe::App for AsciiApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "settings", &self.settings);
         eframe::set_value(storage, "encode", &self.encode);
+        eframe::set_value(storage, "appearance", &self.look);
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.look.glass {
+            [0.0; 4]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        }
     }
 }
 
