@@ -1,7 +1,7 @@
 //! Thin wrappers around the `ffmpeg` / `ffprobe` executables.
 //!
 //! Frames are streamed as raw RGB24 over pipes, so no FFmpeg dev libraries are needed:
-//! any `ffmpeg.exe` on PATH works.
+//! any `ffmpeg.exe` works, found on PATH or in the usual install folders.
 
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,8 +17,17 @@ use crate::ascii::RgbFrame;
 /// so going higher only costs time.
 const MAX_DECODE_SIDE: f64 = 1920.0;
 
+/// Folder holding `ffmpeg.exe` / `ffprobe.exe`, once found. `None` = use PATH as is.
+static FFMPEG_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
 pub fn command(program: &str) -> Command {
-    let mut c = Command::new(program);
+    let exe = match &*FFMPEG_DIR.lock().unwrap() {
+        Some(dir) if program == "ffmpeg" || program == "ffprobe" => {
+            dir.join(format!("{program}{}", std::env::consts::EXE_SUFFIX))
+        }
+        _ => PathBuf::from(program),
+    };
+    let mut c = Command::new(exe);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -28,14 +37,154 @@ pub fn command(program: &str) -> Command {
     c
 }
 
-pub fn ffmpeg_available() -> bool {
-    command("ffmpeg")
-        .arg("-version")
+fn runs(exe: &Path) -> bool {
+    let mut c = Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    c.arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success())
+}
+
+/// Folders worth checking for FFmpeg besides this process's PATH, which can be stale:
+/// a program started by an installer (or by Explorer before a winget install finished)
+/// doesn't see PATH entries added since.
+fn candidate_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(d) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf))
+    {
+        dirs.push(d.join("ffmpeg"));
+        dirs.push(d);
+    }
+    #[cfg(windows)]
+    {
+        // The current PATH as saved in the registry, not as inherited.
+        for key in [
+            r"HKCU\Environment",
+            r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ] {
+            let mut q = Command::new("reg");
+            {
+                use std::os::windows::process::CommandExt;
+                q.creation_flags(0x0800_0000);
+            }
+            if let Ok(out) = q.args(["query", key, "/v", "Path"]).output() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(value) = text
+                    .lines()
+                    .find_map(|l| l.split_once("REG_").map(|(_, v)| v))
+                {
+                    let value = value
+                        .split_once(char::is_whitespace)
+                        .map_or("", |(_, v)| v.trim());
+                    for part in value.split(';').filter(|p| !p.is_empty()) {
+                        dirs.push(PathBuf::from(expand_env(part)));
+                    }
+                }
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            let winget = local.join(r"Microsoft\WinGet");
+            dirs.push(winget.join("Links"));
+            // winget's own package folder, e.g. Gyan.FFmpeg_…\ffmpeg-8.0-full_build\bin
+            if let Ok(pkgs) = std::fs::read_dir(winget.join("Packages")) {
+                for pkg in pkgs.flatten().filter(|p| {
+                    p.file_name()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains("ffmpeg")
+                }) {
+                    if let Ok(inner) = std::fs::read_dir(pkg.path()) {
+                        dirs.extend(inner.flatten().map(|d| d.path().join("bin")));
+                    }
+                }
+            }
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+            dirs.push(home.join(r"scoop\shims"));
+        }
+        dirs.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin"));
+        dirs.push(PathBuf::from(r"C:\Program Files\ffmpeg\bin"));
+        dirs.push(PathBuf::from(r"C:\ffmpeg\bin"));
+    }
+    dirs
+}
+
+/// Expands `%VAR%` references in a registry PATH entry.
+#[cfg(windows)]
+fn expand_env(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) => {
+                let name = &after[..end];
+                match std::env::var(name) {
+                    Ok(v) => out.push_str(&v),
+                    Err(_) => out.push_str(&rest[start..start + end + 2]),
+                }
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push_str(&rest[start..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Finds a working FFmpeg (PATH first, then the usual install folders) and remembers
+/// where it is for every later [`command`]. Returns whether one was found.
+pub fn ffmpeg_available() -> bool {
+    *FFMPEG_DIR.lock().unwrap() = None;
+    if runs(Path::new("ffmpeg")) && runs(Path::new("ffprobe")) {
+        return true;
+    }
+    let exe = |dir: &Path, name: &str| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    for dir in candidate_dirs() {
+        if exe(&dir, "ffmpeg").is_file()
+            && exe(&dir, "ffprobe").is_file()
+            && runs(&exe(&dir, "ffmpeg"))
+        {
+            *FFMPEG_DIR.lock().unwrap() = Some(dir);
+            return true;
+        }
+    }
+    false
+}
+
+/// Installs FFmpeg with winget (per user, no admin prompt) and looks for it again.
+pub fn install_ffmpeg() -> Result<()> {
+    let status = command("winget")
+        .args([
+            "install",
+            "-e",
+            "--id",
+            "Gyan.FFmpeg",
+            "--silent",
+            "--accept-package-agreements",
+            "--accept-source-agreements",
+            "--disable-interactivity",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("could not run winget (App Installer); install FFmpeg manually")?;
+    if ffmpeg_available() {
+        return Ok(());
+    }
+    bail!("winget exited with {status}, and FFmpeg still wasn't found")
 }
 
 /// Actually tries a tiny encode, because `-encoders` lists NVENC even without a usable GPU.

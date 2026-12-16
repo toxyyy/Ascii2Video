@@ -786,7 +786,34 @@ pub fn progress_overlay(ui: &Ui, rect: Rect, text: &str, fraction: f32) {
     painter.rect_filled(bar, 3.0, Color32::from_rgb(40, 40, 40));
     let mut fill = bar;
     fill.set_width(bar.width() * fraction.clamp(0.0, 1.0));
-    painter.rect_filled(fill, 3.0, ACCENT);
+    render_gradient(painter, fill, bar.width());
+}
+
+/// Dark red at the start of a render, bright red at the end.
+pub const RENDER_START: Color32 = Color32::from_rgb(110, 10, 18);
+pub const RENDER_END: Color32 = Color32::from_rgb(255, 64, 64);
+
+/// Fills `rect` (the done part of a bar `full_width` wide) with the red render gradient,
+/// so the colour at any point says how far along the whole render that point is.
+pub fn render_gradient(painter: &egui::Painter, rect: Rect, full_width: f32) {
+    if rect.width() <= 0.0 {
+        return;
+    }
+    let end = lerp_color(RENDER_START, RENDER_END, rect.width() / full_width.max(1.0));
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), RENDER_START);
+    mesh.colored_vertex(rect.right_top(), end);
+    mesh.colored_vertex(rect.right_bottom(), end);
+    mesh.colored_vertex(rect.left_bottom(), RENDER_START);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(mesh);
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
 }
 
 /// True on the first frame a button is pressed and then repeatedly while it is held,
@@ -823,13 +850,15 @@ pub struct TimelineResponse {
     pub released: bool,
 }
 
-/// A tall seek bar: played part in the accent colour, pre-rendered part lighter grey,
-/// export range marked underneath, and a hover tooltip with the time.
+/// A tall seek bar: played part in the accent colour, pre-rendered part lighter grey
+/// (a red gradient while the render is still running), export range marked underneath,
+/// and a hover tooltip with the time.
 pub fn timeline(
     ui: &mut Ui,
     time: f64,
     duration: f64,
     rendered: f32,
+    rendering: bool,
     range: (f64, f64),
     fmt: impl Fn(f64) -> String,
 ) -> TimelineResponse {
@@ -850,7 +879,11 @@ pub fn timeline(
     if rendered > 0.0 {
         let mut r = track;
         r.set_right(track.left() + track.width() * rendered.clamp(0.0, 1.0));
-        painter.rect_filled(r, 4.0, Color32::from_gray(70));
+        if rendering {
+            render_gradient(painter, r, track.width());
+        } else {
+            painter.rect_filled(r, 4.0, Color32::from_gray(70));
+        }
     }
     let mut played = track;
     played.set_right(x_of(time));

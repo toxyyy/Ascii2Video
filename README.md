@@ -28,13 +28,13 @@ A fast desktop app that turns videos and images into **high-detail, full-colour 
 
 ## Install
 
-Download `Ascii2Video-Setup-<version>.exe` from the releases page and run it. It installs per user (no admin rights), adds Start-menu and desktop shortcuts, bundles the fast background-removal model, and offers to install FFmpeg with winget if it's missing.
+Download `Ascii2Video-Setup-<version>.exe` from the releases page and run it. It installs per user (no admin rights), adds Start-menu and desktop shortcuts, bundles the fast background-removal model, and installs FFmpeg with winget if it isn't already on the PC.
 
 ## Requirements
 
-- **FFmpeg** (`ffmpeg` and `ffprobe`) on your `PATH`. On Windows:
+- **FFmpeg** (`ffmpeg` and `ffprobe`). The installer sets it up; otherwise the app finds it on `PATH`, in winget, Scoop or Chocolatey folders, or next to the exe, and offers an **Install FFmpeg** button when it's missing. By hand:
   ```powershell
-  winget install ffmpeg
+  winget install Gyan.FFmpeg
   ```
 - To build: [Rust](https://rustup.rs) 1.85+ (edition 2024).
 

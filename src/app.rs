@@ -15,6 +15,7 @@ use crate::ascii::{
 };
 use crate::jobs::{self, ExportJob, ExportRequest, Player, Prerender};
 use crate::matte::{self, Download, Matte};
+use crate::sound;
 use crate::video::{self, EncodeOptions, VideoCodec, VideoInfo};
 use crate::widgets::{self, ACCENT, Icon, IconButton, StaleAction};
 
@@ -170,7 +171,14 @@ pub struct AsciiApp {
     preset: Option<(usize, usize, u32, Aspect)>,
     confirm_reset: Option<Instant>,
 
+    /// A newly opened video is still on its first pre-render: settings stay hidden.
+    first_render: bool,
+    /// A pre-render is running whose end hasn't been announced (ding) yet.
+    render_watch: bool,
+
     ffmpeg_ok: bool,
+    /// Running in-app FFmpeg install.
+    ffmpeg_install: Option<Receiver<Result<()>>>,
     /// (h264_nvenc, hevc_nvenc) once probed.
     nvenc: Arc<Mutex<Option<(bool, bool)>>>,
     /// Which background-removal models are on disk, indexed like `BgModel::ALL`.
@@ -194,16 +202,7 @@ impl AsciiApp {
         let nvenc = Arc::new(Mutex::new(None));
         let ffmpeg_ok = video::ffmpeg_available();
         if ffmpeg_ok {
-            let n = nvenc.clone();
-            let ctx = cc.egui_ctx.clone();
-            std::thread::spawn(move || {
-                let r = (
-                    video::encoder_works("h264_nvenc"),
-                    video::encoder_works("hevc_nvenc"),
-                );
-                *n.lock().unwrap() = Some(r);
-                ctx.request_repaint();
-            });
+            probe_nvenc(&nvenc, &cc.egui_ctx);
         }
 
         let models = BgModel::ALL.map(|m| matte::find_model(m).is_some());
@@ -253,7 +252,10 @@ impl AsciiApp {
             message: None,
             preset: None,
             confirm_reset: None,
+            first_render: false,
+            render_watch: false,
             ffmpeg_ok,
+            ffmpeg_install: None,
             nvenc,
             models,
             download: None,
@@ -264,6 +266,55 @@ impl AsciiApp {
         app
     }
 
+    // -- FFmpeg -------------------------------------------------------------
+
+    fn ffmpeg_missing_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if let Some(rx) = &self.ffmpeg_install {
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    self.ffmpeg_install = None;
+                    self.ffmpeg_ok = true;
+                    probe_nvenc(&self.nvenc, &ctx);
+                    self.message = Some(("FFmpeg installed.".into(), false));
+                    self.dirty = true;
+                    return;
+                }
+                Ok(Err(e)) => {
+                    self.ffmpeg_install = None;
+                    self.message = Some((format!("{e:#}"), true));
+                }
+                Err(_) => {}
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.colored_label(
+                Color32::LIGHT_RED,
+                "FFmpeg is needed to read and export videos, and it wasn't found.",
+            );
+            if self.ffmpeg_install.is_some() {
+                ui.spinner();
+                ui.label(RichText::new("Installing FFmpeg… (about a minute)").weak());
+                ctx.request_repaint_after(Duration::from_millis(250));
+            } else {
+                if ui.button("Install FFmpeg").clicked() {
+                    let (tx, rx) = bounded(1);
+                    let c = ctx.clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(video::install_ffmpeg());
+                        c.request_repaint();
+                    });
+                    self.ffmpeg_install = Some(rx);
+                }
+                if ui.small_button("Check again").clicked() && video::ffmpeg_available() {
+                    self.ffmpeg_ok = true;
+                    probe_nvenc(&self.nvenc, &ctx);
+                    self.dirty = true;
+                }
+            }
+        });
+    }
+
     // -- state helpers ------------------------------------------------------
 
     fn is_still(&self) -> bool {
@@ -272,6 +323,20 @@ impl AsciiApp {
 
     fn is_video(&self) -> bool {
         self.video.as_ref().is_some_and(|v| !v.is_still())
+    }
+
+    /// Settings are shown once there is something to adjust: a still image, or a video
+    /// whose first pre-render is done (or that can't be pre-rendered).
+    fn settings_visible(&self) -> bool {
+        if self.video.is_none() {
+            return false;
+        }
+        let waiting = self.is_video()
+            && self.first_render
+            && self.ffmpeg_ok
+            && !self.prerender_too_big
+            && self.prerender.as_ref().is_none_or(|p| !p.is_finished());
+        !waiting
     }
 
     fn is_playing(&self) -> bool {
@@ -340,6 +405,8 @@ impl AsciiApp {
                 self.cached = None;
                 self.range = (0.0, info.duration);
                 self.time = 0.0;
+                self.first_render = !info.is_still();
+                self.render_watch = false;
                 self.video = Some(info);
                 self.source = None;
                 self.mask = None;
@@ -443,6 +510,7 @@ impl AsciiApp {
             } else if p.cancel.load(Ordering::Relaxed) {
                 ("Export cancelled.".into(), false)
             } else {
+                sound::ding();
                 (
                     format!(
                         "Exported {} in {:.1}s",
@@ -455,6 +523,16 @@ impl AsciiApp {
             self.export = None;
         }
 
+        if self.render_watch
+            && let Some(p) = &self.prerender
+            && p.is_finished()
+        {
+            self.render_watch = false;
+            self.first_render = false;
+            if p.error.lock().unwrap().is_none() {
+                sound::ding();
+            }
+        }
         if let Some(p) = &self.prerender
             && let Some(e) = p.error.lock().unwrap().take()
         {
@@ -498,7 +576,10 @@ impl AsciiApp {
             self.atlas.clone(),
             ctx.clone(),
         ) {
-            Ok(p) => self.prerender = Some(p),
+            Ok(p) => {
+                self.prerender = Some(p);
+                self.render_watch = true;
+            }
             Err(e) => {
                 self.prerender_too_big = true;
                 self.message = Some((format!("{e:#}"), true));
@@ -1414,8 +1495,16 @@ impl AsciiApp {
                 .prerender
                 .as_ref()
                 .map_or(0.0, |p| p.done() as f32 / p.total.max(1) as f32);
-            let tl =
-                widgets::timeline(ui, self.time, info.duration, rendered, self.range, fmt_time);
+            let rendering = self.prerender.as_ref().is_some_and(|p| !p.is_finished());
+            let tl = widgets::timeline(
+                ui,
+                self.time,
+                info.duration,
+                rendered,
+                rendering,
+                self.range,
+                fmt_time,
+            );
             if let Some(t) = tl.seek {
                 if tl.dragging && self.is_playing() {
                     self.scrub_resume = true;
@@ -1681,7 +1770,6 @@ fn section_with_reset(ui: &mut egui::Ui, title: &str, tip: &str) -> bool {
 impl eframe::App for AsciiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-
         widgets::resize_edges(&ctx);
 
         // Drag & drop.
@@ -1740,10 +1828,7 @@ impl eframe::App for AsciiApp {
         });
         egui::Panel::bottom("status").show(ui, |ui| {
             if !self.ffmpeg_ok {
-                ui.colored_label(
-                    Color32::LIGHT_RED,
-                    "FFmpeg was not found on PATH. Install it (e.g. `winget install ffmpeg`) and restart.",
-                );
+                self.ffmpeg_missing_bar(ui);
             }
             if self.prerender_too_big && self.is_video() {
                 ui.horizontal(|ui| {
@@ -1760,10 +1845,7 @@ impl eframe::App for AsciiApp {
             }
             if let Some((m, err)) = self.message.clone() {
                 ui.horizontal(|ui| {
-                    ui.colored_label(
-                        if err { Color32::LIGHT_RED } else { ACCENT },
-                        m,
-                    );
+                    ui.colored_label(if err { Color32::LIGHT_RED } else { ACCENT }, m);
                     if ui
                         .add(IconButton::new(Icon::Close).size(20.0))
                         .on_hover_text("Dismiss")
@@ -1782,11 +1864,13 @@ impl eframe::App for AsciiApp {
                 ui.add_space(8.0);
             });
         }
+        // Slides in once there is something to adjust, and out while a new video renders.
+        let mut show_settings = self.settings_visible();
         egui::Panel::left("settings")
             .resizable(true)
             .default_size(330.0)
             .min_size(270.0)
-            .show(ui, |ui| self.settings_panel(ui));
+            .show_collapsible(ui, &mut show_settings, |ui| self.settings_panel(ui));
         egui::CentralPanel::default().show(ui, |ui| self.preview(ui));
 
         // Thin window border (the native one is gone).
@@ -1810,6 +1894,20 @@ impl eframe::App for AsciiApp {
         eframe::set_value(storage, "settings", &self.settings);
         eframe::set_value(storage, "encode", &self.encode);
     }
+}
+
+/// Checks in the background which NVENC encoders actually work.
+fn probe_nvenc(nvenc: &Arc<Mutex<Option<(bool, bool)>>>, ctx: &egui::Context) {
+    let n = nvenc.clone();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let r = (
+            video::encoder_works("h264_nvenc"),
+            video::encoder_works("hevc_nvenc"),
+        );
+        *n.lock().unwrap() = Some(r);
+        ctx.request_repaint();
+    });
 }
 
 fn fmt_time(s: f64) -> String {

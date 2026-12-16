@@ -2,7 +2,7 @@
 
 #define AppName "Ascii2Video"
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.2.1"
 #endif
 
 [Setup]
@@ -30,7 +30,6 @@ ArchitecturesInstallIn64BitMode=x64compatible
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"
-Name: "ffmpeg"; Description: "Install FFmpeg with winget (required, not found on this PC)"; GroupDescription: "Requirements:"; Check: FfmpegMissing
 
 [Files]
 Source: "..\target\release\ascii2video.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -44,7 +43,8 @@ Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\ascii2video.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "winget"; Parameters: "install -e --id Gyan.FFmpeg --accept-package-agreements --accept-source-agreements"; StatusMsg: "Installing FFmpeg…"; Flags: waituntilterminated; Tasks: ffmpeg
+; FFmpeg is required. Installed once, only when it isn't already on this PC.
+Filename: "winget"; Parameters: "install -e --id Gyan.FFmpeg --silent --accept-package-agreements --accept-source-agreements --disable-interactivity"; StatusMsg: "Installing FFmpeg (needed to read and export videos)…"; Flags: waituntilterminated runhidden; Check: FfmpegMissing
 Filename: "{app}\ascii2video.exe"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
@@ -55,7 +55,22 @@ Type: filesandordirs; Name: "{localappdata}\Ascii2Video\models"
 function FfmpegMissing: Boolean;
 var
   Code: Integer;
+  FindRec: TFindRec;
+  Packages: String;
 begin
-  Result := not (Exec(ExpandConstant('{cmd}'), '/c where ffmpeg >nul 2>nul', '', SW_HIDE,
-    ewWaitUntilTerminated, Code) and (Code = 0));
+  Result := False;
+  { On PATH? }
+  if Exec(ExpandConstant('{cmd}'), '/c where ffmpeg >nul 2>nul', '', SW_HIDE,
+    ewWaitUntilTerminated, Code) and (Code = 0) then
+    Exit;
+  { Installed by winget but PATH not refreshed yet? }
+  if FileExists(ExpandConstant('{localappdata}\Microsoft\WinGet\Links\ffmpeg.exe')) then
+    Exit;
+  Packages := ExpandConstant('{localappdata}\Microsoft\WinGet\Packages\');
+  if FindFirst(Packages + 'Gyan.FFmpeg*', FindRec) then
+  begin
+    FindClose(FindRec);
+    Exit;
+  end;
+  Result := True;
 end;

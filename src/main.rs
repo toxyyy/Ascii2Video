@@ -4,10 +4,11 @@ mod app;
 mod ascii;
 mod jobs;
 mod matte;
+mod sound;
 mod video;
 mod widgets;
 
-use eframe::egui;
+use eframe::{egui, egui_wgpu};
 
 fn main() -> eframe::Result {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -39,6 +40,17 @@ fn main() -> eframe::Result {
             .with_resizable(true)
             .with_icon(std::sync::Arc::new(widgets::app_icon(64)))
             .with_drag_and_drop(true),
+        // Don't block on vsync when presenting. Windows repaints the window several times per
+        // mouse move while it is being dragged; waiting for a monitor refresh on each of those
+        // capped window movement at about a third of the refresh rate. The app only repaints
+        // when something changes (playback paces itself), so this costs nothing at idle.
+        wgpu_options: egui_wgpu::WgpuConfiguration {
+            surface: egui_wgpu::SurfaceConfig {
+                present_mode: egui_wgpu::wgpu::PresentMode::AutoNoVsync,
+                desired_maximum_frame_latency: Some(2),
+            },
+            ..Default::default()
+        },
         ..Default::default()
     };
     eframe::run_native(
@@ -60,6 +72,9 @@ fn headless(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
     let [input, output, rest @ ..] = args else {
         anyhow::bail!("usage: ascii2video --headless <input> <output.png|output.mp4> [options]");
     };
+    if !video::ffmpeg_available() {
+        anyhow::bail!("FFmpeg was not found; install it with `winget install Gyan.FFmpeg`");
+    }
     let (input, output) = (
         std::path::Path::new(input),
         std::path::PathBuf::from(output),
